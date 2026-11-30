@@ -18,6 +18,10 @@
 # cannot silently change what runs. Never a floating tag (CLAUDE.md,
 # Versioning & Release Policy).
 #
+# 0.6.0 (AIQG-116): writes the response-cache columns (cache_state,
+# cache_saved_*, ...; tas-spark-jobs migration 004 / aether-shared 011). Apply
+# 011 before this image: its INSERT names those columns.
+#
 # 0.2.0 (AIQG-47): writes the cache-aware cost columns (migration 003) and
 # ships AIQG-3's decomposition writer, which the previous ffa6290 image
 # predates -- those 8 columns existed but were never populated.
@@ -87,7 +91,7 @@ spec:
   mode: cluster
   pythonVersion: "3"
   sparkVersion: 3.5.0
-  image: registry-api.tas.scharber.com/tas-spark-jobs:0.5.0@sha256:84fb09341474da2073d60f908cf32f288e4a143e392def6cd39357927cfa4eb3
+  image: registry-api.tas.scharber.com/tas-spark-jobs:0.6.0@sha256:7403e019f90072cbc8e769cff2d8c74d01760df0ba6eac06e2301e4fb8790268
   imagePullPolicy: Always
   mainApplicationFile: local:///opt/spark/jobs/aiqg_aggregator/main.py
   deps:
