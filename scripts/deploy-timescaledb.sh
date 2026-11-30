@@ -29,6 +29,8 @@ kubectl create configmap timescaledb-migrations \
   --from-file="$MIGRATIONS_DIR/007_event_metrics_token_owner.sql" \
   --from-file="$MIGRATIONS_DIR/008_event_metrics_actor_1h.sql" \
   --from-file="$MIGRATIONS_DIR/009_tool_call.sql" \
+  --from-file="$MIGRATIONS_DIR/010_event_metrics_actor_counts_1h.sql" \
+  --from-file="$MIGRATIONS_DIR/011_event_metrics_cache_1h.sql" \
   --dry-run=client -o yaml | kubectl apply -f -
 
 # 4. Delete previous migration job if it exists (jobs are immutable)
@@ -43,6 +45,11 @@ echo "Waiting for migrations to finish..."
 kubectl wait --for=condition=complete job/timescaledb-migrate -n "$NAMESPACE" --timeout=120s
 
 echo "=== TimescaleDB deployment complete ==="
+echo ""
+echo "One-time backfills are NOT run by the Job (it re-runs every file). After the"
+echo "first apply of 010/011, run them by hand, in order, per their headers:"
+echo "  $MIGRATIONS_DIR/backfill/010_actor_counts_backfill.sql"
+echo "  $MIGRATIONS_DIR/backfill/011_cache_columns_backfill.sql   (after tas-spark-jobs 0.6.0 and aiqg-dashboard-be 0.50.0 are deployed)"
 echo ""
 echo "Verify with:"
 echo "  kubectl exec -n $NAMESPACE statefulset/timescaledb-shared -- psql -U tas_events_rw -d tas_events -c '\\d+ events'"
