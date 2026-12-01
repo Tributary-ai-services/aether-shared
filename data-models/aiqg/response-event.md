@@ -13,8 +13,8 @@ kafka_topic: tas.aiqg.response.v1
 storage: TimescaleDB hypertable aiqg.response_events
 partition_key: complete_at
 primary_key: (response_event_id, complete_at)
-version: 1.3.0
-last_updated: 2026-11-21
+version: 1.4.0
+last_updated: 2026-12-01
 status: spec draft
 ```
 
@@ -170,6 +170,16 @@ What the request offered the model, for the "never called" report (design `org-s
 | `tools_offered` | array of `{"name": text, "schema_bytes": int}` | No | absent | One entry per offered tool. Sent **once per toolset per tenant per hour per gateway replica**, not on every request, so its absence does not mean the request offered no tools (`tools_schema_bytes` says that). |
 
 The aggregator explodes `tools_offered` into [[tool-call-event]] §2.3 `aiqg.tool_catalogue` rows: `snapshot_at` = the event time truncated to the UTC hour, `server_id` NULL (the model's tool list does not say which server serves a tool), `observed_by = 'gateway'`, `tenant_id` from this event. Since tas-spark-jobs 0.5.0. A response with no `tenant_id` contributes no catalogue rows. These fields do not reach `aiqg.event_metrics`; that projection is unchanged.
+
+#### Request Labels (TAS-Labels)
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `labels` | object, string → string | No | absent | The caller's `TAS-Labels` header, parsed and validated by the gateway (key `^[a-z][a-z0-9_]{0,39}$`, value 1–128 printable characters, at most 16 labels, 2048 bytes total; a violation is a `400` and no event). Identical on the paired [[request-event]]. Absent when the header was not sent. |
+
+Labels are their own namespace: a label named like a built-in field (`source_app`, `workflow`) never overwrites it. The aggregator stores the whole envelope in `aiqg.event_metrics.raw`, so labels are read at `raw->'data'->'labels'->>'<key>'` with no column or Spark change. A reader that merges labels with top-level fields (the dashboard's simulated `target_locale` / `content_type` / `risk`) gives the top-level field precedence: `COALESCE(NULLIF(raw->'data'->>'k',''), raw->'data'->'labels'->>'k')`.
+
+Header syntax (tas-llm-router `internal/middleware/aiqg_labels.go`): `TAS-Labels: target_locale=fr-CA; content_type=course_text`. Pairs are separated by `;` or `,`, the header may be repeated, and values are percent-decoded once. Labels are metadata and are not scanned; they are stripped before the vendor.
 
 #### Payload Retention
 
@@ -695,6 +705,7 @@ If `account.compliance_hold = true`, the retention policy on `aiqg.response_even
 | 1.1.0 | 2026-11-20 | Added `scan_once`, `scan_messages`, `scan_skipped`, `attestation_hits`, `scan_ms` (§2, Scan-Once). Inbound Assurance counts are once per conversation when `scan_once` is true. | Plan #22 GK-5a: re-scanning the resent history on every turn multiplied every finding by the conversation length (tas-llm-router#278, #280, #281). |
 | 1.2.0 | 2026-11-20 | Added `tas_auth_token_id`, `token_owner_sub` (§2, Identity & Linkage), copied to `event_metrics.token_id` / `owner_sub`. | Plan #22 WP1.3 (aether-shared#124). Row added 2026-11-21; #124 bumped the version without one. |
 | 1.3.0 | 2026-11-21 | Added `tools_schema_bytes`, `tools_offered` (§2, Offered Toolset). `tools_offered` feeds `aiqg.tool_catalogue` (tas-spark-jobs 0.5.0). | Plan #22 T.5/T.7: the never-called report needs what was offered, not only what was called (tas-llm-router#284). |
+| 1.4.0 | 2026-12-01 | Added `labels` (§2, Request Labels) from the `TAS-Labels` header. Reaches `event_metrics.raw` unchanged; no column. | Live traffic needs the free-form labels simulated traffic carries (ev-localization `target_locale` / `content_type` / `risk`, and `channel`). |
 
 ### Non-Breaking Change Posture
 

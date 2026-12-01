@@ -2,7 +2,7 @@
 
 **Service:** tas-llm-router (AIQG mode) → Kafka → aiqg_aggregator (Spark) → TimescaleDB
 **Storage:** Dual-face — CloudEvent on Kafka topic `tas.aiqg.request.v1`, row in TimescaleDB hypertable `aiqg.request_events`
-**Document version:** v1.0.0
+**Document version:** v1.1.0
 **Last updated:** 2026-05-31
 **Status:** Initial spec draft
 
@@ -78,6 +78,7 @@ This document specifies the request event only. The paired response event is doc
 | `endpoint` | text | yes | no | yes | Inbound request path, normalized. E.g. `/openai/v1/chat/completions`, `/anthropic/v1/messages`. |
 | `model` | text | yes | no | yes | Vendor model identifier as it appeared in the request body. E.g. `gpt-4o-mini`, `claude-3-7-sonnet-20250219`. |
 | `source_app` | text | no | yes | yes | Derived from the TAS-Auth token's `source_app` claim **or** the customer-supplied `TAS-Source-App` header (header wins if both present). Free-form, max 128 chars. |
+| `labels` | object (string → string) | no | yes | no | The caller's `TAS-Labels` header (`key=value` pairs, `;`- or `,`-separated, repeatable). Key `^[a-z][a-z0-9_]{0,39}$`, value 1–128 printable characters, at most 16, 2048 bytes; a violation is `400`. Own namespace — never overrides a built-in field. Same object on the [[response-event]] (§ Request Labels). |
 | `source_ip` | inet | yes | no | no | Client IP after trusted-proxy header normalization. May be IPv4 or IPv6. |
 | `region` | text | yes | no | yes | Region where this request was processed. One of `us-east`, `us-west`, `eu`. Set by deployment, not request. |
 | `tas_auth_token_id` | UUID | yes | no | yes | The customer-issued `tas_qg_live_*` token used. FK → AIQG token table (managed by `aiqg-dashboard-be`). Since Plan #22 P1 it is also stamped on the [[response-event]], with the token owner's `sub` as `token_owner_sub`, because the aggregator reads response events only. |
@@ -771,4 +772,5 @@ Postgres TDE at the volume level is in place via the K3s storage class. Per-colu
 
 | Version | Date | Author | Notes |
 |---|---|---|---|
+| v1.1.0 | 2026-12-01 | TAS Platform | Added `labels` from the `TAS-Labels` header. |
 | v1.0.0 | 2026-05-31 | TAS Platform | Initial spec draft. Defines the dual-face (CloudEvent + TimescaleDB) request envelope, full field reference, lifecycle states, Kafka and Timescale wire formats, examples, and the non-breaking-change guarantees against existing `com.tas.activity.llm.*` events. |
