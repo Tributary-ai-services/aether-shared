@@ -73,13 +73,17 @@ Indexes: `(tenant_id, created_at DESC)`; partial on `(tenant_id, response_event_
 | `tenant_id` | UUID | yes | From the authenticated principal (AIQG token row or JWT claim) — never from the body |
 | `response_event_id` | string ≤200 | one-of | Exact event reference (`[[response-event]]`) |
 | `client_request_id` | string ≤200 | one-of | The app's stable id sent on the original LLM call (e.g. `X-Request-ID`); recorded on the `[[request-event]]` payload |
-| `signal_type` | enum | yes | `thumb`, `accept_reject`, `rating`, `task_success`, `reward`, `edit_distance`, `custom` |
+| `signal_type` | enum | yes | `thumb`, `accept_reject`, `rating`, `task_success`, `reward`, `edit_distance`, `custom`, `post_edit_distance`, `reviewer_verdict`, `format_preserved` (gateway-written: `judge`, `judge_pairwise`) |
 | `value` | float | yes | Normalized numeric value (§4) |
 | `source_app` | string | no | Defaults to the AIQG token's `source_app` on the token-auth path |
 | `occurred_at` | timestamptz | no | When the outcome happened; defaults to ingest time |
 | `experiment_id` / `variant` | string | no | Copied from the resolved event line when promoted (experiments runner, Phase 2) |
 | `resolved` | bool | — | Whether the referenced event was found in Loki at ingest |
-| `metadata` | JSONB ≤8KiB | no | Caller payload; may carry PII — keep minimal. On gateway-written `judge` rows it carries a reserved provenance block (§3.1) |
+| `metadata` | JSONB ≤8KiB | no | Caller payload; may carry PII — keep minimal. On gateway-written `judge` rows it carries a reserved provenance block (§3.1). `reason` is reserved for `reviewer_verdict` (§4.1) |
+| `simulated` | bool | — | Written by Simulate volume (dashboard migration 074); never set on ingest. Clear simulated deletes these rows |
+| `simulation_run_id` | UUID | — | The simulation run that wrote a simulated row |
+| `event_efficacy`, `event_model` | float / text | — | Reviewer signals only: the referenced response's CLEAR efficacy (0–100) and model, stamped at write time from `aiqg.event_metrics` (no cross-database join). NULL = not correlated |
+| `target_locale`, `locale_tier`, `content_type`, `term_check_passed` | text / bool | — | Reviewer signals only: the response's localization labels, when it carried them |
 
 ### 3.1 Reserved `metadata` keys on gateway-written `judge` rows
 
@@ -115,6 +119,32 @@ own grades count toward its own eligibility. See [[routing-decision]] §5.8.
 | `reward` | any number | as-is |
 | `edit_distance` | number `≥ 0` | as-is |
 | `custom` | any number or boolean | as-is (bool → 1/0) |
+| `post_edit_distance` | number `0..1` (0 = no edits) | as-is |
+| `reviewer_verdict` | `"accept"`, `"reject"`, `true`, `false`, `1`, `0` | `1` (accept) / `0` (reject) |
+| `format_preserved` | `true`, `false`, `0`, `1` | `1` / `0` |
+
+### 4.1 Reviewer signals
+
+`post_edit_distance`, `reviewer_verdict` and `format_preserved` are the outcomes a
+translation-management system reports: the linguist's normalised edit distance,
+the reviewer's verdict, and whether placeholders, tags or subtitle timing
+survived. `reviewer_verdict` takes an optional top-level `reason` (≤500 bytes),
+stored as `metadata.reason`; `reason` on any other signal type is refused
+(`400 invalid_reason`). At ingest the referenced response's efficacy, model and
+localization labels are stamped onto the row (best-effort, 30-day lookback).
+
+`GET /api/v1/reviewer-agreement?days=30` compares them with CLEAR efficacy by
+locale tier × model and by content type (reviewed count, mean efficacy, mean
+post-edit distance, reject rate, format-failure rate, correlation of efficacy
+with reviewer satisfaction). Simulated and real rows are reported in separate
+blocks and never aggregated together.
+
+```json
+POST /api/v1/feedback
+{ "response_event_id": "5f0c…", "signal_type": "post_edit_distance", "value": 0.18, "source_app": "tms" }
+{ "response_event_id": "5f0c…", "signal_type": "reviewer_verdict", "value": "reject", "reason": "terminology: gas station" }
+{ "response_event_id": "5f0c…", "signal_type": "format_preserved", "value": true }
+```
 
 Correlation ids: ≤200 printable chars, no `"` or `\` (they are embedded in LogQL matchers). At least one id required; `response_event_id` wins when both are present.
 
