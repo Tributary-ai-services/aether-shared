@@ -33,6 +33,7 @@ kubectl create configmap timescaledb-migrations \
   --from-file="$MIGRATIONS_DIR/011_event_metrics_cache_1h.sql" \
   --from-file="$MIGRATIONS_DIR/012_event_metrics_tags_idx.sql" \
   --from-file="$MIGRATIONS_DIR/013_event_metrics_clear_1h.sql" \
+  --from-file="$MIGRATIONS_DIR/014_event_metrics_channel_1h.sql" \
   --dry-run=client -o yaml | kubectl apply -f -
 
 # 4. Delete previous migration job if it exists (jobs are immutable)
