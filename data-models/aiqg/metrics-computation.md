@@ -200,7 +200,8 @@ Verified against the live TimescaleDB cont-aggregate definitions + the read path
   - `total_cost_usd = sum(...)`, `total_tokens = sum(...)`.
   - `{min,avg,max}_latency_ms = {min,avg,max}(end_to_end_ms) FILTER (WHERE … IS NOT NULL)`.
   - `inbound_findings/outbound_findings = sum(assurance_*_count)`; `nist_* = sum(nist_*)`.
-- **`event_metrics_1h`** (rolls up `event_metrics_1m`): every `avg_*` is **request-count-weighted** — `sum(avg_X × request_count) / NULLIF(sum(request_count), 0)` — so the hourly mean equals the true mean across the minute buckets. `min_latency_ms = min(min_latency_ms)`, `max_latency_ms = max(max_latency_ms)`; cost/tokens/findings/NIST are plain `sum`.
+- **`event_metrics_1h`** (rolls up `event_metrics_1m`): every `avg_*` is **request-count-weighted** — `sum(avg_X × request_count) / NULLIF(sum(request_count), 0)`. `min_latency_ms = min(min_latency_ms)`, `max_latency_ms = max(max_latency_ms)`; cost/tokens/findings/NIST are plain `sum`. **Known bias (AIQG-121):** a minute whose `avg_X` is NULL (all cache hits, which carry no efficacy/cost/reliability, or all blocked) leaves the numerator but stays in the denominator, so the hourly value reads low by the share of such minutes. The definition cannot be changed without recreating it from raw, which would erase the history it holds beyond raw retention.
+- **`event_metrics_clear_1h`** (Timescale migration 013, from raw, same grouping as `_1h`): `request_count` plus `clear_<dim>_sum` and `clear_<dim>_n` for all six dimensions. Readers (aiqg-dashboard-be 0.51.0: `QueryCLEARSeries` at 1h+ steps, `QueryDriftScalars`) join it to `_1h` on (bucket, tenant, workflow, vendor) and use `sum/n` where the row exists and agrees on `request_count`, falling back to `_1h`'s `avg_X × request_count` (counting `request_count` only where `avg_X` is not NULL) elsewhere — hours older than raw, before the backfill, or a refresh race. `aiqg_mcp.usage_1h` still reads `_1h` unchanged (its consumer reads no CLEAR column).
 - **Percentiles are NOT in the cont-aggs.** p50/p95/p99 latency always hit the **raw** hypertable via `percentile_cont(q) WITHIN GROUP (ORDER BY end_to_end_ms::float8)` (or Loki `quantile_over_time`).
 
 **Which TS query reads which table** (the load-bearing nuance):
@@ -209,7 +210,7 @@ Verified against the live TimescaleDB cont-aggregate definitions + the read path
 |---|---|
 | `QueryCLEARSeries` (CLEAR-over-time chart) · `QueryCostSeries` (cost-over-time) · `QueryDriftScalars` (drift composite + cost, weighted) | **everything else** — `QueryPreviewScalars` (headlines), `QueryLatencySeries`/percentiles, `QueryAvoidableCost`, `QueryGroundedness`, `QueryVendorBreakdown`, `QueryPeriodSpend`, `QueryProjectedSavings`, `QueryReductionReconciliation`/`Validation`, `QueryAgentRollups`, `QueryFlowRollups`, `QueryStatusCounts`, `QueryExperimentResults`, `QueryTagCounts`, `QueryEvents`/`ByID` |
 
-- `QueryCLEARSeries`/`QueryCostSeries` pick `_1m` for sub-day windows, `_1h` for longer (≈60× fewer rows).
+- `QueryCLEARSeries` picks `_1m` for sub-hour steps and `_1h` (+ `event_metrics_clear_1h`) for `1h`/`6h`/`1d`. Since 0.51.0 it re-buckets by summing (sum ÷ count per dimension, or request-weighting `_1m`'s minute averages over the minutes that have a value), never `avg(avg_X)`, which weighted a one-request minute or hour the same as a busy one. `QueryCostSeries` reads raw.
 - **TS-first, Loki-fallback:** every report read prefers TimescaleDB; on TS error / unconfigured / empty window it falls back to LogQL over the promoted Loki fields (§1.3). Loki is the **only** source for the latency-decomposition stages (§6) and drift's p95 (percentiles aren't in cont-aggs).
 
 ---
