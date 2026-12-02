@@ -397,7 +397,7 @@ Today a server is added only by `kubectl apply` of a `FederatedMCPServer`. The f
   - It checks that no outsider request changes B's rows, and that the flag-off router answers identically with and without the header.
   - Review fixes: a relink revokes the old org's people at once (rows carry their Aether org, migration 067); `org.deleted` removes every member; the reconcile appends removals and demotions (never grants); every org-gated write is checked with a valid body against an owner positive control.
   - It runs in CI on a PostgreSQL service container and fails there rather than skip.
-  - Not built: `/home?scope=all` (`supports_all: false`) and personal scopes.
+  - Built 2026-12-02 behind `HOME_ALL_ORGS`: the all-orgs Home, as `GET /api/v1/home/all` (not `/home?scope=all`). Not built: personal scopes.
 
 ### P6: Forward and Follow-ups
 

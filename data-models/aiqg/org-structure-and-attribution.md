@@ -413,7 +413,7 @@ Because each org is its own tenant, the executive view in D7 ("each org they man
   - **Removal event lost, or never sent:** until the next reconcile appends the removal, so up to about 24 h. A reconcile that cannot reach Aether heals nothing, so an Aether outage extends this for as long as it lasts.
   - Drift on an org-role row (`aiqg_team_history_drift`) is still worth an alert: `member_missing` and a role raised in Aether are never healed by the reconcile.
 - **Personal scopes (D5) are not offered yet.** No AIQG account is provisioned per person. A `personal` account exists only when an operator links one by hand, and personal scopes have no rows in `team_member_history`. So `/me/orgs` lists a personal scope only when it is the JWT tenant.
-- **The all-orgs Home is not built.** It would be the one cross-tenant read: the server fans out one scoped query per org the viewer may see and returns the cards side by side. No query ever spans two tenants at once, and nothing is summed across orgs except on that page, for that viewer. Until it ships, `/me/orgs` returns `supports_all: false`, and every page, Home included, shows one org at a time.
+- **The all-orgs Home** (`HOME_ALL_ORGS`, off by default; built 2026-12-02 as Plan #22 A.1) is the one cross-tenant read: `GET /api/v1/home/all` fans out one scoped query per org the viewer may see and returns the cards side by side. No query ever spans two tenants at once, and nothing is summed across orgs. The route ignores `X-AIQG-Tenant`; the list is the caller's own, the same one `/me/orgs` returns. Standing is worked out per org: realm roles count in the JWT tenant only, and an org where the viewer is a plain member gets a card with no numbers (`withheld: "member_scope"`). Personal scopes are left out. With the flag off the route is absent, `/me/orgs` returns `supports_all: false`, and every page, Home included, shows one org at a time.
 - **The gate.** `cmd/server/tenancy_gate_test.go` walks every route the production router mounts (`engine.Routes()` of the router `main` builds), with two orgs and four people:
   - a member of A;
   - the owner of both;
@@ -788,7 +788,7 @@ CREATE TABLE aiqg.mcp_connection (
   - The default entry may have `[]`.
 - `active_tenant_id`: the tenant this request resolves to. That is the header's tenant when it is in `orgs`, otherwise the JWT tenant.
 - The route is never refused because of the header, so the first load (no header) and a load after a refusal always work. The list is computed from the verified JWT subject only.
-- `supports_all`: `false` until `/home?scope=all` exists.
+- `supports_all`: `true` when `GET /api/v1/home/all` is mounted (`HOME_ALL_ORGS`), else `false`.
 - `503 tenant_check_unavailable` when the membership copy cannot be read.
 
 `X-AIQG-Tenant: <tenant uuid>` on any `/api/v1` route:
