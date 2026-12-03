@@ -321,7 +321,7 @@ CREATE INDEX ON aiqg.team_member_history (tenant_id, aether_team_id, valid_from 
 | `aiqg-admin` (realm role, existing) | deployment | admin of the caller's own tenant; **not** an org role. With the multi-org viewer on it does not travel into a switched org, and the cross-tenant activity report needs `aiqg-platform-operator` instead (§5.4) |
 
 - **An org must have at least one owner** (Aether enforces it). A team without an owner/admin forwards to its org's owners and is flagged "no manager" in Settings.
-- **Audit:** structure changes are audited where they are made (aether-be); AIQG's own writes (token placement, targets, workflow owners, `user_key` mappings, follow-ups) append to `aiqg.audit_log` (`org.token.placed`, `org.target.set`, `org.workflow_owner.set`, `org.user_key.mapped`) **in the same transaction**, fail-closed. This is stricter than the current best-effort `sdlc.workflow.renamed`.
+- **Audit:** structure changes are audited where they are made (aether-be); AIQG's own writes (token placement, targets, workflow owners, `user_key` mappings, the person-visibility setting) append to `aiqg.audit_log` (`org.token.placed`, `org.target.set`, `org.workflow_owner.set`, `org.user_key.mapped`, `org.person_visibility.set`) **in the same transaction**, fail-closed. This is stricter than the current best-effort `sdlc.workflow.renamed`.
 
 ### 5.2 Token placement: the org pays (D5)
 
@@ -542,39 +542,61 @@ Raw events age out at 90 days, so per-unit history must be materialized before t
 
 ### 9.2 Home summary
 
-One endpoint serves Home so the page makes one call: `GET /api/v1/home?scope=<unit_id|tenant>&period=&widgets=` returns one section per widget in the viewer's layout (§11.1). The original sections are the needs-attention list, one card per child unit (owner, spend + trend, the five scores, status per target), and the six top-5 tables. The tables rank **orgs, teams, apps or workflows** (switch), ordered by needs-attention (worst against target first) or best. Person rows appear only for viewers allowed by D11.
+One endpoint serves Home so the page makes one call: `GET /api/v1/home?scope=<unit_id|tenant>&period=&widgets=` returns one section per widget in the viewer's layout (§11.1). The original sections are the needs-attention list, one card per child unit (owner, spend + trend, the five scores, status per target), and the six top-5 tables. The tables rank **teams, apps, tools or workflows** (switch), ordered by needs-attention (worst against target first) or best. Workflows are ranked by cost, their only score, so only the Spend table has rows (built 2026-12-03, Plan #22 A.2). **Orgs** are ranked by the all-orgs Home, `GET /api/v1/home/all` (§5.4), which carries the same six tables in `scorecard`: the rank spans tenants and `/home` does not, so `rank=orgs` on `/home` is a 400. Person rows appear only for viewers allowed by D11.
 
 ### 9.3 Forward and Follow-ups (D9)
+
+Built 2026-12-02 as Plan #22 P6, behind `FOLLOWUPS_ENABLED` (migration `075_followup.sql`).
 
 ```sql
 CREATE TABLE aiqg.followup (
   id            UUID PRIMARY KEY,
   tenant_id     UUID NOT NULL,
-  unit_id       UUID NOT NULL,                   -- Aether team id (or the org's tenant id)
+  unit_id       TEXT NOT NULL,               -- Aether team id, or the org's tenant id
+  subject_kind  TEXT NOT NULL DEFAULT 'unit' -- what the problem is about
+                CHECK (subject_kind IN ('unit','mcp_server','tool')),
+  subject_key   TEXT NOT NULL,               -- the unit id, or the server or tool key (§9.5)
   metric        TEXT NOT NULL,               -- as org_target.metric, or 'other'
-  title         TEXT NOT NULL,               -- the one-sentence issue
+  title         TEXT NOT NULL,               -- the one-sentence issue, at most 300 characters
   snapshot_id   UUID NOT NULL REFERENCES aiqg.report_snapshot(id),  -- frozen numbers
-  to_sub        TEXT NOT NULL,               -- the unit's manager or owner
+  to_sub        TEXT NOT NULL,
   cc_subs       TEXT[] NOT NULL DEFAULT '{}',
-  note          TEXT NOT NULL DEFAULT '',
+  note          TEXT NOT NULL DEFAULT '',    -- at most 4000 characters
   reply_by      DATE,
   created_by    TEXT NOT NULL,
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
--- State changes and replies. Append-only; current state = newest row.
+-- State changes and replies. Append-only; current state = newest row with a state.
 CREATE TABLE aiqg.followup_event (
   id           BIGSERIAL PRIMARY KEY,
   followup_id  UUID NOT NULL REFERENCES aiqg.followup(id),
   state        TEXT CHECK (state IN ('open','acknowledged','resolved','closed')),
   comment      TEXT,
   by_sub       TEXT NOT NULL,
-  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CHECK (state IS NOT NULL OR comment IS NOT NULL)
 );
+-- A frozen Home view is a report_snapshot of its own kind.
+ALTER TABLE aiqg.report_snapshot ADD COLUMN kind TEXT NOT NULL DEFAULT 'report'
+  CHECK (kind IN ('report','home_drill'));
 ```
 
-- **Forward** defaults To = the unit's manager (else owner), Cc = the parent org's owner, and freezes the drilled view into `report_snapshot` so the manager sees the same numbers the executive saw. The snapshot body gains a `kind: "home_drill"` and its scope; existing report snapshots are unaffected.
-- The recipient gets an email through the existing mail worker, with a link to the follow-up, and sees it in **Follow-ups** (header link, with a count of open items). States: open → acknowledged → resolved (by the recipient) → closed (by the sender). Overdue items (past `reply_by`) are flagged on the sender's Home.
-- A follow-up also links to the **live** view, labelled as live, so the manager can see whether the numbers have moved since.
+Three things differ from the first draft of this section, and why:
+- `unit_id` is text, like every Aether id AIQG stores.
+- `subject_kind` and `subject_key` name what the problem is about, as targets and Needs your attention already do. A tool or server problem can be forwarded, and an item that is already forwarded is recognised.
+- `report_snapshot.kind` is a column, not a field of the body. The Reports list and `GET /reports/:id` read `kind = 'report'` only, so a frozen Home view is never served by them. It is read only through its follow-up, after the follow-up's own visibility check.
+
+**Forward** (`POST /followups`):
+- The server finds the problem in Needs your attention and freezes the view itself, from the same snapshot Home reads for the caller's period. The client sends no numbers. A problem that is not in the list can be forwarded with the sender's own title.
+- Default To is the unit's manager, else the org's owner; Cc is the org's owners. A tool or server problem goes where the §9.5 routing table sends it. The sender and the recipient are never copied. With nobody to default to, the sender must choose (`422 no_recipient`).
+- `GET /followups/recipients?scope=` gives those defaults and the people the sender may choose instead, by name only.
+- A plain member may forward only the problems of their own teams, and only to the org's owners and their own teams' managers: D11 does not let a member see who else is in the org. In an org that shows people to everyone (§12) a member may choose anyone.
+
+**Follow-ups:**
+- Everyone on a follow-up except whoever acted gets a message in the header inbox, and an email when an address is known. The email carries the sentence, the note and a link, never the numbers. Both are best effort.
+- States: open → acknowledged → resolved (by the recipient) → closed (by the sender). The copied can reply. An admin who is not on a follow-up can read it and not act. Overdue items (past `reply_by`) come first in the sender's list and in the Home `follow_ups` section.
+- `GET /followups/:id` returns the frozen view. The page labels it **Snapshot** and links to the same unit on Home, labelled as live, so the manager can see whether the numbers have moved since.
+- A Needs-your-attention item carries `follow_up {id, state, to_sub}` when the viewer can see one that is not closed, and the UI shows that state in place of a second Forward button. Forward is on Needs your attention, a team card's missed target, the worst tool problem, and the Tools page.
 
 ### 9.4 ✦ Ask (D10)
 
@@ -758,8 +780,11 @@ CREATE TABLE aiqg.mcp_connection (
 | GET | `/api/v1/me/orgs` (multi-org viewer, §5.4; 404 with `MULTI_ORG_VIEWER` off) | signed-in user — the tenants the caller may select with `X-AIQG-Tenant` |
 | GET | `/api/v1/home?scope=&period=&widgets=` | org member or any team's member (D11 applied: members get their own teams, §11.1) |
 | GET | `/api/v1/metrics/units?view=billed\|reported\|involving\|served` | org member (D11 applied) |
-| GET / POST | `/api/v1/followups` | org member (lists those to, cc or by the caller; admins all) |
+| GET / POST | `/api/v1/followups` | org member (lists those to, cc or by the caller; `?all=true` for `aiqg-admin`). POST: anyone whose Home covers the unit |
+| GET | `/api/v1/followups/recipients?scope=` | org member — the default To and Cc for a unit, and who may be chosen (a plain member: owners and their own teams' managers) |
+| GET | `/api/v1/followups/:id` | sender, recipient, cc; `aiqg-admin` read-only — with the frozen view |
 | POST | `/api/v1/followups/:id/events` | recipient, cc or sender |
+| GET / PUT | `/api/v1/org/person-visibility` (`PERSON_VISIBILITY_SETTING_ENABLED`) | GET: org member. PUT: the org's owner only (§12) |
 | POST | `/api/v1/ask` (streamed) | org member, viewer-scoped |
 | GET / POST / DELETE | `/api/v1/home/pins` | the viewer |
 | GET / PUT / DELETE | `/api/v1/home/layout` (resolved layout; PUT writes the viewer's own; DELETE or a null layout resets) | the viewer |
@@ -829,7 +854,7 @@ Which rows a unit holds:
 - `owner_unit_id`: always present. `""` means no owner, and the tenant id means the org itself.
 - `owner_unit_name`: the team's name, omitted when empty.
 
-**D11, enforced by the server** (default `org_person_visibility = managers`; the tenant setting is not built yet):
+**D11, enforced by the server** (default `org_person_visibility = managers`; the tenant setting was built 2026-12-03 as Plan #22 A.3, see §12). With `everyone`, each rule below also admits every member of the org or of one of its teams:
 - `GET /org/teams`: each team has `member_count` and `members_visible`.
   - `members` (each `{sub, role, since}`) is listed only to aiqg-admin, org owners and admins, and managers of that team or of a team above it.
   - Everyone else, including platform operators, gets `[]`.
@@ -956,7 +981,7 @@ CREATE INDEX ON aiqg.home_layout (tenant_id, owner_kind, owner_key, created_at D
 | `vendor_mix` | `{scope, from, to, requests, cost_usd, top_vendor, top_vendor_share, single_vendor, single_vendor_threshold: 0.9, vendors: [{vendor, requests, success, cost_usd, spend_share, uptime_pct, models: [{model, requests, cost_usd, spend_share}]}]}`; shares are 0-1, uptime 0-100, nil without data | `/metrics/vendor-mix` (new) |
 | `compliance_posture` | `{scope, from, to, active_bundles, enforcing_bundles, bundles: [{id, name, mode, rules_enabled, rules_enforced, rules_log_only}], rules: {enabled, enforced, log_only, disabled, high_severity}, high_severity_findings, nist: {secure_resilient, privacy_enhanced, valid_reliable, safe} \| null}`. Enforced = enabled, `redact` or `block`, in an `enforce` bundle; every other enabled rule is log-only. `nist` is the `/reports/preview` scan, org scope only | `/metrics/compliance-posture` (new) |
 | `visibility` | `{scope, from, to, gateway_requests, imported_traces, imported_turns, imported_by_source: [{source, traces, turns}], known_apps, routed_apps, unrouted_apps: [..], routed_share_pct}`. Known apps are team-history `source_app` members; org scope only | `/metrics/visibility` (new), `/imports/counts` (new) |
-| `follow_ups` | `{available: false, reason, open: 0, overdue: 0, items: []}` until P6 | Follow-ups (P6) |
+| `follow_ups` | With `FOLLOWUPS_ENABLED`: `{available: true, open, overdue, to_me, from_me, items}`, the viewer's five active follow-ups, overdue first. Otherwise `{available: false, reason, open: 0, overdue: 0, items: []}` | Follow-ups (`/followups`) |
 | `my_usage` | the `/me/usage` body over the window (capped at 90 days), for the caller's own `sub` | `/me/usage?from=&to=` (from/to added) |
 
 **Layouts.** `GET /api/v1/home/layout` resolves user → org default → system and returns `{source: "user" | "org_default" | "system", layout, layout_version, user, org_default, can_set_org_default}`, where `user` and `org_default` are `{layout, layout_version, updated_at, updated_by}` or `null`. `system` comes with `layout: null`: the per-role defaults are versioned in the UI. `PUT /api/v1/home/layout` takes `{"layout": [...], "layout_version": n}` (`layout_version` defaults to 1); `{"layout": null}` or `DELETE` is Reset. Entries are shape-checked (an array of at most 40 objects, each with a `widget` name of 1-64 characters and `w` from 1 to 12, 32 KiB in all); unknown widget names are kept. `PUT / DELETE /api/v1/org/home-default` take the same body and are for an org **owner** only (role `owner` on the org row), audited as `org.home_default.set` / `org.home_default.cleared` in the same transaction: if the audit row cannot be written, nothing is. Every write returns the resolved layout. Storage is migration `065_home_layout.sql` (the plan's `060` was taken).
@@ -973,9 +998,14 @@ CREATE INDEX ON aiqg.home_layout (tenant_id, owner_kind, owner_key, created_at D
 - **Unit filter** in Traffic Explorer and Engineering (Sessions, Workflows), and an owner column on workflows.
 - Labels: "session" for `conversation_id`, "run" for `flow_id`, "workload type" for the router `workflow` column.
 
-### 11.3 Weekly digest (proposed, not yet decided)
+### 11.3 Weekly digest
 
-The same "Needs your attention" list and org cards, emailed weekly to owners through the existing `digest_subscription` and digest worker, with Forward links. Executives often live in email; the data and the rendering are the Home endpoint's, so it costs one template.
+Built 2026-12-03 behind `DIGEST_HOME_ENABLED` (Q6 agreed).
+
+- A section of the existing weekly digest, not a second email: the same `digest_subscription` rows, schedule and worker.
+- It holds the org's Needs your attention (top five) and one row per team directly under the org: spend, the change on the week before, and the targets it missed. It is read from the same snapshot and judged the same way as Home for those seven days.
+- No person is named. A digest goes to whatever address was subscribed, and who manages a team is a person row (D11). So "Forward links" is one link to Home, where the reader forwards under their own standing.
+- Tool and server problems are not in it. If the section cannot be read, the digest goes out without it.
 
 ---
 
@@ -984,6 +1014,11 @@ The same "Needs your attention" list and org cards, emailed weekly to owners thr
 - `owner_sub` and `owner_email` are personal data. Email is stored on the token row only (for display); events carry `owner_sub` only.
 - Baggage `user.id` stays pseudonymous (attribution doc rule); mapping it to a person is an owner/admin act recorded in `team_member_history`.
 - **Person-level rankings and costs** (D11) are visible to owners and managers of a unit containing the person, and to admins, by default. Tenant setting `org_person_visibility: managers | everyone`, default `managers`. A person always sees their own.
+  - Built 2026-12-03 (Plan #22 A.3): table `aiqg.org_setting` (migration `076`), `GET` and `PUT /api/v1/org/person-visibility` behind `PERSON_VISIBILITY_SETTING_ENABLED`.
+  - The org's **owner alone** changes it: not an admin, a team manager, a platform operator or `aiqg-admin`. The change is audited in its transaction as `org.person_visibility.set` (resource type `org_setting`, metadata `from` and `to`).
+  - `everyone` is every member of the org or of one of its teams. It opens the rows that name a person: team members on `/org/teams`, token owners, audit actors and the people in audit metadata, `set_by` on placements, targets and ticket prefixes, a person's default team, the owners on Unassigned, and who a member may forward a follow-up to.
+  - It does not open the org's numbers: a member's Home still covers their own teams. Someone outside the org and a platform operator gain nothing.
+  - The value is applied where the caller's standing is worked out, so every route that hides a person follows it. A setting that cannot be read fails the request.
 - **Ask** never returns what the viewer's Home would not show (§9.4); questions and answers are logged with the viewer's `sub` for audit, and answers store ids and aggregates, not prompt text.
 - **Follow-up notes** are free text written by the sender; they are not sent to the model and not indexed.
 - No text is stored by the proposer; evidence is ids and counts.
