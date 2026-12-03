@@ -401,10 +401,12 @@ Today a server is added only by `kubectl apply` of a `FederatedMCPServer`. The f
 
 ### P6: Forward and Follow-ups
 
-- **Backend:** `061_followup.sql`. `report_snapshot` gains `kind: home_drill`. `POST/GET /followups` and `/followups/:id/events`. Email through the existing mail worker. Overdue items feed the sender's Home.
-- **UI:** a Forward dialog on Needs your attention, on every widget row and on drill pages. A Follow-ups page (To me, From me, Cc) with snapshot vs live. A count in the header.
-- **Weekly digest (§11.3):** only if Q6 is agreed; one template.
-- **Verify:** forward a real red item from John to a test manager account. The email arrives, the snapshot numbers match the moment of sending, and acknowledge → resolve → close works.
+**Built and released 2026-12-02** (backend 0.54.0, UI 0.34.0), behind `FOLLOWUPS_ENABLED`. The live check passed: a real red item forwarded to a test manager account, the message and the email arrived, the snapshot matched, and acknowledge → resolve → close worked. The work plan and its as-built notes are in aiqg-dashboard-be `docs/design/plan-22-p6-p7.md`.
+
+- **Backend:** `075_followup.sql` (the number `061` was taken). `report_snapshot` gains a `kind` column with `home_drill`. `GET`/`POST /followups`, `GET /followups/:id`, `GET /followups/recipients` and `POST /followups/:id/events`. Delivery to the header inbox and by email. Overdue items come first on the sender's Home.
+- **UI:** a Forward dialog (To, Copy, note, reply-by) on Needs your attention, a team card's missed target, the worst tool problem and the Tools page. A Follow-ups page (To me, From me, Copied) with snapshot and live labelled. A count in the header. Help topic `start.follow-ups`.
+- **Weekly digest (§11.3):** Q6 agreed. Built 2026-12-03 as a section of the existing digest, behind `DIGEST_HOME_ENABLED`.
+- **Also built with it, from design that Plan #22 had left unbuilt:** the scorecard ranks by workflows and by orgs (design §9.2), and the `org_person_visibility` setting (design §12, behind `PERSON_VISIBILITY_SETTING_ENABLED`), both 2026-12-03.
 - **Size:** M (6 days).
 
 ### P7: ✦ Ask
