@@ -233,6 +233,20 @@ contract works, using one field and no new storage.
 rung decided* — an explicit header, a route rule and global strategy carry
 different audit meanings, exactly as `resolved_policy_bundle_source` already does.
 
+**Provider names (Plan #23 R5, 2026-12-05).** Every provider a rule names —
+`provider_override`, a `fallback.chain[].provider`, a `selection.weights` key —
+is a provider the gateway serves, by its configured name (tas-llm-router
+`providers.list`), not one of a hardcoded pair. aiqg-dashboard-be validates them
+at write time against the gateway's catalogue (`/v1/models` + `/v1/providers`);
+a name the gateway does not serve is a 400 naming what is configured, and with
+the catalogue unreachable a well-formed name is accepted (the same degradation
+as chain model checks). `provider_override` is stored lower-cased. The gateway
+also lower-cases names from rules (pin, chain tiers, weight keys) before
+matching them, because its provider map is keyed by the lower-case configured
+name and an exact match would skip `Mistral` silently. See
+[provider-credentials §11](./provider-credentials.md#11-named-providers-plan-23-r4r5-2026-12-05)
+for how BYOK keys follow each provider through a fallback.
+
 ### 5.3 `health` + `budgets` — the resilience primitives
 
 ```jsonc
@@ -259,6 +273,19 @@ different audit meanings, exactly as `resolved_policy_bundle_source` already doe
   indefensible for a 3,324-token RAG call.
 
 ### 5.4 `fallback.chain` + `constraints`
+
+> **⚠ Found 2026-12-05 (Plan #23 R5 audit): the chain walk is not on the live
+> completion path.** tas-llm-router's walk (`internal/server/fallback.go`
+> `completeWithFallback` → `walkChainFrom`, tas-llm-router#153) is called only
+> from `handleNonStreamingCompletion`, which is reached only from
+> `handleStreamingCompletion`, which nothing calls. Every completion route
+> (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`) goes through
+> `handle{Non,}StreamingCompletionWithRetry`, which knows only the caller's
+> `fallback_config`. The same unreachable function carries step 7's pre-flight
+> limits and output caps and the served-affinity record. So a route rule's
+> `fallback.chain` is validated, resolved and attached to the request, and then
+> never walked. Tracked as a follow-up; wiring it is a behaviour change for
+> every tenant with a chain or limits configured.
 
 Ordered tiers rather than a boolean, with every entry validated against the
 tenant's compliance constraints at write time.

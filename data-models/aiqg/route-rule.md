@@ -79,7 +79,7 @@ Stored as a single `matchers` map property on the node for atomic updates and si
 |---|---|---|---|
 | `url_path` | string (RE2 regex) | MVP | Matches the request URL path. Example: `^/openai/v1/chat/completions$`. Anchors recommended. |
 | `source_app` | string[] | MVP | Matches any value of the `source_app` claim on the `TAS-Auth` token. Example: `["billing-api-prod", "claims-api-prod"]`. |
-| `vendor` | enum[] | MVP | One or more of `openai`, `anthropic` (extensible). |
+| `vendor` | string[] | MVP | One or more provider NAMES the gateway serves (`openai`, `anthropic`, or any `providers.list` name, Plan #23). Note: the gateway does not send vendor to the resolver, so a rule constraining it is refused at write time (`ValidateFor`). |
 | `model` | string[] | MVP | One or more model identifiers, e.g., `["gpt-4o-mini", "claude-3-7-sonnet"]`. Exact match. |
 | `customer_header_match` | `{header_name: string, regex_value: string}` | MVP | Single header match, regex on the value. Example: `{header_name: "X-Environment", regex_value: "^production$"}`. Header names matched case-insensitively. |
 | `workflow_type` | enum[] | **Phase 2** | Reserved field. One or more of `single_turn_qa`, `rag`, `agentic`, `summarization`, `code_generation`, `classification_extraction`. MVP API rejects creation if set. |

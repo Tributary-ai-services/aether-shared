@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS aiqg.provider_credential (
     id               UUID PRIMARY KEY,
     aiqg_account_id  UUID NOT NULL,              -- scope (account-level)
     tenant_id        UUID NOT NULL,              -- denormalized for resolve-by-tenant
-    provider         TEXT NOT NULL,              -- openai | anthropic | … (whitelist)
+    provider         TEXT NOT NULL,              -- gateway provider NAME: openai | anthropic | mistral | … (§11; CHECK added in 080)
     label            TEXT NOT NULL DEFAULT '',   -- human name ("prod openai")
     key_last4        TEXT NOT NULL,              -- masked display only
     -- envelope-encrypted payload (NEVER the plaintext):
@@ -125,8 +125,9 @@ Absent row = default (`allow_shared_fallback = true`, `stored_credentials_enable
 | Route | Behavior |
 |---|---|
 | `GET /api/v1/account/credentials` | List **masked** (`id, provider, label, key_last4, enabled, created_at, last_used_at`). Never plaintext. |
-| `POST /api/v1/account/credentials` | Body `{provider, label, api_key}`. Validates provider whitelist + key format; encrypts; stores; returns masked metadata + `key_last4`. Plaintext accepted once, **never returned**. Audited. |
-| `POST /api/v1/account/credentials/:id/test` | Server-side probe: decrypt + make a minimal provider call (e.g. list models) → `{ok, detail}`. Never echoes the key. |
+| `GET /api/v1/account/credential-providers` | The providers a key can be stored for: `{providers: [{name, kind, display_name}], catalogue_available}` (§11). Never includes an endpoint URL. |
+| `POST /api/v1/account/credentials` | Body `{provider, label, api_key}`. `provider` must be a provider the gateway serves, by its configured name (§11): `400 invalid_provider` for a malformed name, `400 unknown_provider` for one the gateway does not serve, `503 provider_catalogue_unavailable` when the gateway's list cannot be read and the name is not built in. Encrypts; stores; returns masked metadata + `key_last4`. Plaintext accepted once, **never returned**. Audited. |
+| `POST /api/v1/account/credentials/:id/test` | Server-side probe: decrypt + make a minimal list-models call against the provider's own endpoint, by its kind (§11) → `{ok, detail}`. Never echoes the key. |
 | `PUT /api/v1/account/credentials/:id` | Rotate (new `api_key`) or toggle `enabled`/`label`. Audited. |
 | `DELETE /api/v1/account/credentials/:id` | Delete. `204`. Audited. |
 | `GET/PUT /api/v1/account/credential-policy` | Read/set `allow_shared_fallback` for the tenant. Admin-only. |
@@ -189,6 +190,8 @@ The resolved key is set as the upstream `Authorization` before the provider call
 
 Add to the response event (additive, `omitempty`): `credential_source` enum `upstream_header | stored | tas_shared` and, when stored, `credential_id`. Never the key. Lets the dashboard show "N% of traffic on your keys vs TAS keys" and per-credential usage — and pairs with the Spend Governor / cost work (whose spend is on whose key).
 
+When a request is served by a provider other than the routed one (a fallback, §11.3), `credential_source`/`credential_id` describe the call that SERVED, alongside `routed_vendor` and `fallback_from` ([response-event](./response-event.md) 1.5.0).
+
 ---
 
 ## 8. UI (aiqg-ui)
@@ -219,7 +222,38 @@ Copy leads with the refined promise: **"We never hold your keys — unless you b
 
 ---
 
-## 11. Related Documentation
+## 11. Named providers (Plan #23 R4/R5, 2026-12-05)
+
+The gateway serves any number of providers, each configured by **name** in tas-llm-router `providers.list` (`kind` is only the wire protocol, `openai` or `anthropic`). A credential's `provider` is that name. Nothing in the vault, the resolver or the injection path is specific to OpenAI or Anthropic any more.
+
+### 11.1 Which names are valid
+
+aiqg-dashboard-be reads the gateway's `GET /v1/models` (owned_by) and `GET /v1/providers` (`details: [{name, kind, display_name, base_url}]`, added by tas-llm-router for R4) through its provider catalogue (5-minute cache). One function, `checkProviderName`, decides for credentials and route rules alike:
+
+| Name | Gateway list readable | Gateway list unreadable | No gateway configured |
+|---|---|---|---|
+| `openai`, `anthropic` (built in) | valid | valid | valid |
+| served by the gateway | valid | credentials: `503 provider_catalogue_unavailable`; route rules: accepted if well formed | `400 unknown_provider` |
+| not served | `400 unknown_provider` (message lists what is configured) | as above | `400 unknown_provider` |
+| malformed (`^[a-z][a-z0-9_-]{0,62}$` fails) | `400 invalid_provider` | `400 invalid_provider` | `400 invalid_provider` |
+
+Names are trimmed and lower-cased first (`Mistral` → `mistral`). Migration 080 adds a `NOT VALID` CHECK with the same pattern on `aiqg.provider_credential.provider`. The built-in pair is always valid so a briefly unreachable gateway never blocks an existing workflow; credentials are strict otherwise because a secret is never stored under a name nobody could confirm.
+
+`GET /account/credential-providers` returns the gateway's providers, the built-in pair, and any provider the account already holds a key for (so a key for a provider since removed from the gateway can still be seen, rotated and deleted). The key test probes `base_url + /models` (kind `openai`, Bearer) or `base_url + /v1/models` (kind `anthropic`, `x-api-key`) using the base URL the gateway reports; the base URL never reaches the browser.
+
+### 11.2 Resolution and injection
+
+Unchanged in shape: the gateway calls `/internal/credentials/resolve?tenant=&provider=<name>` with the routed provider's configured name. The handler normalises the name and has no allowlist.
+
+### 11.3 A key is bound to the provider it was resolved for
+
+Before R4 the resolved key rode the request context unbound, so any path that called a **second** provider with the same context sent it the first provider's key: the caller's `fallback_config` (which tries every other registered provider), a route rule's failover chain, and a judge or shadow replay on a different vendor. With named providers that would hand a tenant's OpenAI key to a third-party vendor. Now:
+
+- `upstreamkey.With(ctx, vendor, key)` binds the key to a provider name, and providers read it only through `upstreamkey.For(ctx, ownName)`.
+- Each fallback provider or chain tier gets its own decision: the tenant's stored key for *that* provider → else the TAS shared key if `allow_shared_fallback` → else (BYOK-only) the provider is **skipped**, recorded in the routing reasons and on `llm_router_provider_fallback_total{outcome="skipped_byok"}`.
+- A per-request `TAS-Upstream-Authorization` key is for the routed provider only; a fallback provider never receives it.
+
+## 12. Related Documentation
 
 - [[token-accounting]] — cost/usage the `credential_source` attribution pairs with
 - `internal/middleware/aiqg.go` (Path A gate), `internal/server/server.go` (routing → provider), `pkg/aiqg/{tokens,policy,cacheconfig}` (resolver pattern this mirrors)
