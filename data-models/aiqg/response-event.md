@@ -13,7 +13,7 @@ kafka_topic: tas.aiqg.response.v1
 storage: TimescaleDB hypertable aiqg.response_events
 partition_key: complete_at
 primary_key: (response_event_id, complete_at)
-version: 1.4.0
+version: 1.5.0
 last_updated: 2026-12-01
 status: spec draft
 ```
@@ -90,6 +90,8 @@ data: <ResponseEvent JSON, see §2.2>
 |---|---|---|---|---|
 | `vendor` | enum | No | from req | Denormalized from the [[request-event]] routing decision (`openai`, `anthropic`, …). Lets per-vendor cost/token dashboards read the response stream directly without joining the request event, and survives a lost request event (see [§12 KI-2](#12-known-issues)). |
 | `model` | text | No | from req | Denormalized vendor model id (e.g. `gpt-4o-mini`, `claude-haiku-4-5-20251001`). Same source as [[request-event]] `model`; powers per-model rollups in [[aggregated-metrics]] (the `model` scope dimension). |
+| `routed_vendor` | text | No | absent | Present **only** when a provider other than the one routing chose served this response (Plan #23 R5): the provider NAME routing chose. Then `vendor`/`model` name the provider that actually served, which is what cost is priced and billed against. Before 1.5.0 a fallback response kept the routed vendor, so it was priced against the provider that had just failed. |
+| `fallback_from` | text[] | No | absent | Present with `routed_vendor`: every provider NAME that failed, or was skipped (BYOK-only tenant with no stored key for it), before the one that served, in order. Groundwork for B4's "traffic moved to vendor X" feed; also counted on `llm_router_provider_fallback_total{from,to,path,outcome}`. |
 
 #### Outcome & Status
 
@@ -706,6 +708,7 @@ If `account.compliance_hold = true`, the retention policy on `aiqg.response_even
 | 1.2.0 | 2026-11-20 | Added `tas_auth_token_id`, `token_owner_sub` (§2, Identity & Linkage), copied to `event_metrics.token_id` / `owner_sub`. | Plan #22 WP1.3 (aether-shared#124). Row added 2026-11-21; #124 bumped the version without one. |
 | 1.3.0 | 2026-11-21 | Added `tools_schema_bytes`, `tools_offered` (§2, Offered Toolset). `tools_offered` feeds `aiqg.tool_catalogue` (tas-spark-jobs 0.5.0). | Plan #22 T.5/T.7: the never-called report needs what was offered, not only what was called (tas-llm-router#284). |
 | 1.4.0 | 2026-12-01 | Added `labels` (§2, Request Labels) from the `TAS-Labels` header. Reaches `event_metrics.raw` unchanged; no column. | Live traffic needs the free-form labels simulated traffic carries (ev-localization `target_locale` / `content_type` / `risk`, and `channel`). |
+| 1.5.0 | 2026-12-05 | Added `routed_vendor`, `fallback_from` (§2). A cross-provider fallback now restamps `vendor`, `model`, `credential_source` and `credential_id` to the call that served. Additive, omitempty: a response served by its routed provider is byte-identical. | Plan #23 R5 (tas-llm-router): any configured provider can be a fallback target, so the event must say which one served and which ones failed. |
 
 ### Non-Breaking Change Posture
 
