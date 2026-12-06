@@ -1,0 +1,478 @@
+# Lab ▸ Model selection — design
+
+**Date:** 2026-12-06 · **Status:** design, nothing built · **Route:** `/lab/models` in `aiqg-ui` (a dashed placeholder today) · **Scope:** the page, the reads behind it, and the three actions it may start. Companion to [`model-fit.md`](./model-fit.md) (backend, P0–P5) and [`model-fit-ui.md`](./model-fit-ui.md) (UI).
+
+> **The question the page answers.** *"If this workload moved to model X, what would happen to quality, cost and speed, on our own traffic?"* It answers before anyone switches.
+>
+> **Reports ▸ Model choice** (`/reports/model-economics`) is the backward-looking counterpart: what the models we use have cost us. This page looks forward. It is a Lab page. Nothing on it touches live traffic until someone starts an experiment, and a shadow comparison only bills replays. It never reroutes a request.
+
+---
+
+## 0. Summary
+
+Pick a **segment**: a workload as the platform already classifies it, or a locale group from a pack. The page lists **every model the gateway catalogue serves**, compares each against the model serving that segment today, and shows quality, cost per request and speed. Each figure sits on one **evidence tier** (live, shadow, imported, simulated), carries its own sample size, and is never blended with another tier. Below the sample minimum, a cell says how much more data it needs instead of showing a number. The page can start three things: a shadow comparison, an experiment, or a route-rule draft that opens in Govern and is not applied.
+
+On today's data the page is mostly honest emptiness, and it is designed to be. As of 2026-12-06 the only tenant with comparison-grade volume has it **because of simulated events**. §9.1 describes a defect that lets those events into the tables that gate live routing; it must be fixed before this page ships.
+
+---
+
+## 1. What already exists, and what this design relies on
+
+Everything below was checked against `origin/main` on 2026-12-06.
+
+| Capability | Where | State | Used for |
+|---|---|---|---|
+| Gateway catalogue: per-provider `supported_models` with `input_cost_per_1k`, `output_cost_per_1k`, capability flags and `unpriced` | tas-llm-router `internal/types/capabilities.go:59-64` (`Unpriced`, "zero cost fields are ambiguous (free vs. unknown)"); set at `internal/config/providers.go:192`; served by `GET /v1/capabilities` (`internal/server/server.go:1063`, handler `:3213`) | live | the candidate list and prices |
+| A vendor added by ConfigMap alone | `internal/config/providers_file.go:13-33` (`PROVIDERS_FILE`, R6); live since router 5.123.0 | live: Ollama `qwen2.5:0.5b`, declared `$0`, on 2026-12-06 | constraint 1 |
+| Provider list with display names | `GET /v1/providers` (`server.go:1059`, `internal/server/provider_details.go:13-21`); dashboard-be `GET /api/v1/account/credential-providers` (`provider-credentials.md` §11, line 128); UI `credentialProvidersSlice.ts:1-25` | live | provider names and labels |
+| The dashboard's proxy to the catalogue | aiqg-dashboard-be `internal/handlers/gateway_read.go:74` (`GET /api/v1/gateway/capabilities`); cached by `internal/handlers/provider_catalogue.go:123-262` | live | the server-side join (§6) |
+| UI price reader: `$0` and unpriced kept apart | aiqg-ui `src/services/dashboardApi.ts:2366-2392` (`ModelPrice.unpriced`, `isPriced`) | live | "Free" vs "—" |
+| Measured verbosity per `(model, workflow)`: truncated and synthetic excluded, floor 100 | aiqg-dashboard-be `internal/store/verbosity.go:103-123`; floor `go-aiqg-resilience/selection.go:209` | live | live-tier output length |
+| Measured CLEAR per `(model, workflow)`, with the judged score kept separate, floor 200 | `internal/store/quality.go:104-107, 197-200`; struct `go-aiqg-resilience/signals.go:232-262`; floor `signals.go:155` | live | live-tier completion and judged quality |
+| `GET /model-verbosity`, `GET /model-quality` | `internal/handlers/model_economics.go:37-38` | live | reused |
+| Fit per `(model, workload_class, evidence_tier)` | `internal/store/workload_fit.go:29-65`; handler `internal/handlers/workload_fit.go:44-87` (`gating_tier: proxy_live`) | **built; 0 rows in prod** (checked 2026-12-06) | imported tier |
+| The fit worker writes the `imported_trace` tier only | `internal/workloadfit/fit.go:131,143` | built | imported tier |
+| Workload class space: seed classes and their origin (`global`/`seed`/`declared`/`clustered`/`residual_variance`) | aether-shared `go-aiqg-workload/classes.go:44-48`, `seed.go:45`, `UnseparableIntents` `seed.go:164` | built | grouping by workload |
+| Customer labels and the rule learner | `internal/handlers/workload_label.go:45-47` | live | grouping by a named workload |
+| Experiments: lifecycle `draft → dry_run → running → paused → completed → archived` | `internal/handlers/experiments.go:52-59`; UI `src/pages/ExperimentsPage.tsx:170-185` | live | the experiment action |
+| "Go live" confirmation: the one transition that reroutes | aiqg-ui `src/pages/ExperimentsPage.tsx:283-284`; wizard copy "An experiment splits live traffic…" `src/components/experiments/ExperimentWizard.tsx:178` | live | the experiment guard |
+| Shadow eval: replays the control arm against each variant and runs a pairwise judge. Each experiment declares its own rate in `guardrails.shadow_eval_pct` | tas-llm-router `pkg/aiqg/experiments/experiments.go:61-80, 318-337`; `internal/server/judge.go:294-370` | built; the global default is 0 | the shadow action |
+| Shadow records paired token usage for both arms (#183) and the replay's truncation | `internal/server/judge.go:641-683` (`judge_pairwise`, `shadow.variant_*_tokens`, `variant_truncated`) | built | shadow-tier cost on the candidate's own verbosity |
+| Verdict: non-inferiority with ε = 0.05, a 5% objective win, n ≥ 30 per arm, z-test at p < 0.05 | `internal/handlers/verdict.go:13-31, 152-170` | live | experiment results |
+| Judge calibration against human signals | `internal/handlers/calibration.go:27-44` (`GET /judge/calibration`) | live | the "how far to trust the judge" line |
+| Reviewer agreement by locale tier × model, simulated and real kept apart | `internal/handlers/reviewer_agreement.go:20-47`; `internal/store/reviewer_agreement.go:17-40` | live | simulated locale figures (phase A) |
+| Pack locales and tiers | `internal/simulate/loc.go:116-129` (`LocaleTier`: high/mid/low); estimates `loc.go:143-166`; regional models `loc.go:40-87` ("Simulation only: none is in the gateway's routing catalogue", line 41-42) | live (pack metadata) | locale groups |
+| Simulated model tiers mapped to Claude models | `internal/simulate/spec.go:120-136` (`TierModel`) | live | see §9.3 |
+| Imported traces scored and priced separately from gateway events | `internal/handlers/imports_score.go:20-25` (writes `aiqg.imported_event_metrics`, never the gateway hypertable) | live | imported tier |
+| Lab gate | aiqg-ui `src/config/lab.ts:85-121` (`useLabAccess`, `lab_access` from `GET /api/v1/me`, falling back to the admin check); Lab APIs are still gated by tenant only (backlog Plan #23 B7 note) | live | access |
+| Lab banner text | aiqg-ui `src/components/lab/LabChrome.tsx:19` | live | chrome |
+| The placeholder this replaces | aiqg-ui `src/config/lab.ts:65-71`, `src/App.tsx:201`, `src/pages/lab/LabPlaceholderPage.tsx` | live | — |
+| Route-rule matchers: `url_path`, `source_app`, `vendor`, `model`, `customer_header_match`; `workflow_type` reserved | `route-rule.md` §2 lines 74-86; aether-shared `go-aiqg-matcher/matcher.go:42-54` | live | the draft-a-rule action |
+| Route rules default to `enabled=false`, `mode=disabled` | `route-rule.md` lines 66-72 | live | "draft, not applied" |
+| Route-rule failover chains are never walked in production | `routing-decision.md` §5.4 lines 277-290; backlog **AIQG-134** | open defect | stated on the page |
+
+**Does not exist yet:** a `shadow_replay` evidence tier in the fit store (the tiers are `proxy_live`, `imported_trace` and `offline_corpus`, `workload_fit.go:31-33`); a `simulated` tier anywhere except the reviewer-agreement split; gateway-side inline workload classification, so **no `proxy_live` row can carry a `workload_class`** (model-fit memo, "Why nothing gates yet"); a body for `CheaperModelAvailable`, which still returns `nil, nil` (`internal/suggestions/conditions.go:247-288`); a locale label on live events (the dimension reader takes `raw.data.target_locale`, a simulated-only field, `internal/timescale/event_dims.go:33`; 0 live events carry it); a route-rule matcher for a workload class or a locale; `shadow_eval_pct` in the UI's guardrail type (`dashboardApi.ts:2883-2886` has only `max_traffic_pct` and `objective`); a versioned price table (`/v1/pricing`, `model-fit.md` §4.6).
+
+---
+
+## 2. Purpose and the questions the page answers
+
+1. **What serves this segment today, and what does it cost per request?** (live)
+2. **Which models could serve it?** All of them, from the catalogue. A model that lacks a capability the segment uses (for example tool calls when the segment's requests carry tools) is listed with the reason it cannot take the work, not dropped.
+3. **For each candidate, what does each tier of evidence say about quality, cost per request and speed, and how much of it is there?**
+4. **Where the evidence cannot separate two models, the page says so:** "No difference we can detect", with the sample size and the size needed to detect a given gap.
+5. **What is the next step, and what does it risk?** Shadow (costs money, no user impact), experiment (splits live traffic), or a rule draft (applies nothing).
+
+What it does **not** answer: whether a model is correct on this workload in an absolute sense (§5.3), or anything about another tenant's traffic.
+
+---
+
+## 3. Users and access
+
+- **Who:** administrators and holders of `aiqg-lab` (`LAB_ACCESS_TEXT`, `lab.ts:88-89`), typically the ML/AI team and subject-matter experts. A Lab reader evaluating a switch is not necessarily the person allowed to apply one.
+- **The UI gate** is `useLabAccess()` (`lab.ts:106-121`). Anyone else who reaches `/lab/models` gets `LabNoAccess`, as on every Lab page.
+- **The backend gate is weaker than the UI's.** Lab APIs check the tenant only. The new read (§6.2) **must** check `lab_access` on the server, and so must the two writes it leads to: experiment create and transition, which run with `shadow_eval_pct` set. A shadow comparison spends the tenant's money. Recommendation in §11, D3.
+- **Who can go live.** Starting the `running` transition stays where it is today (the Experiments page and its confirm). Route rules are saved in Govern under that page's own permissions. This page never holds either permission itself.
+
+---
+
+## 4. Page structure and copy
+
+Layout follows the Lab template (`DESIGN-GUIDE.md` §9 "Lab"): banner, the Lab header with "Back to AIQG", the left menu (a scrolling row on a phone), then cards. Tokens are the Lab palette (`aiqg-lab-*`, guide §5). Status chips are the guide's §4 chips, and they are used **only** for the incumbent's own target state. A comparison is not a target, so candidates never get an on/off-target chip.
+
+### 4.1 Banner (unchanged)
+
+"You are in the Lab. Nothing here touches live traffic until an experiment is started, and simulated data is always labelled." (`LabChrome.tsx:19`)
+
+### 4.2 Header and verdict
+
+Eyebrow: `Lab · Model selection · <segment label> · last 7 days`.
+
+The verdict is one sentence built from the evidence. It never restates a number that is below its minimum. Templates, in priority order:
+
+| Condition | Verdict |
+|---|---|
+| A candidate has live or shadow evidence above its minimum, is cheaper per request, and has no detectable quality loss | "**gpt-5.4-mini** costs 18% less per request than **claude-haiku-4-5** for Support answers, with no quality difference we can detect in 412 shadow pairs. Run an experiment to confirm before switching." |
+| Evidence exists but separates nothing | "No candidate is cheaper per request than **claude-haiku-4-5** for Support answers with enough evidence to say so. 2 comparisons are collecting data." |
+| Only simulated evidence exists for the segment | "Every figure for this locale group is a simulated estimate from the EV Training & Localization pack. Nothing here has been measured on your traffic." |
+| Nothing measured | "Nothing has been measured for Support answers yet. Start a shadow comparison to collect evidence without changing what users get." |
+
+No "Why?" control on this page in phase A, because Ask has no subject kind for a comparison (guide §8.12). A `{kind: "model_comparison", segment, candidate}` subject is listed as later work (§8, UI-9).
+
+### 4.3 "What are you choosing for?": the segment picker
+
+Two tabs, a segmented control (guide §8.19):
+
+- **Workloads.** One row per segment, with volume and share of spend over the window. Each row carries a **grouping-source chip**:
+  - `Measured on your traffic`: a workflow from the gateway's own classification (`model_verbosity.workflow`), or a declared or clustered class with local `separation_evidence`.
+  - `Your label`: a class from a customer label (`workload_label.go`), with its learner state (usable / restates filter / nothing learnable).
+  - `Seed prior, not tested on your traffic`: a `global` or `seed` class with no local separation evidence. This is the wording `model-fit.md` §4.2a line 190 commits to.
+- **Locales.** One row per pack locale group (§4.6). Chip: `Pack metadata`. Locale tiers come from `simulate.LocaleTier` (`loc.go:125-129`) and are not measured. Each row also says whether any live traffic carries a locale label. Today none does.
+
+A segment with no live traffic still appears if any tier has evidence for it. A segment with no evidence anywhere does not appear; the empty state (§7) explains.
+
+### 4.4 Evidence key (always visible, above the table)
+
+Four chips, the same chips used on every number:
+
+| Chip | Meaning, as printed | May justify a switch? |
+|---|---|---|
+| **Live** | Measured on requests your gateway served. | **Yes.** The only tier that can. |
+| **Shadow** | Real requests from your traffic replayed to the candidate. Users still got the current model's answer. | No. It motivates an experiment. |
+| **Imported** | From traces imported into the Lab (for example Claude Code). Single vendor by construction. | No. |
+| **Simulated** | An estimate built into an industry pack. Not a measurement. | No. Simulated figures are never compared with any other tier. |
+
+Line under the chips: "Each number shows the evidence it rests on. Numbers from different evidence are never added together or averaged."
+
+### 4.5 Today's model (incumbent strip)
+
+"**claude-haiku-4-5** (anthropic) serves 94% of Support answers · $0.87 per 1,000 requests `Live n=36,043` · finished cleanly 99% `Live` · judged quality 0.81 `Live, 212 judged of 1,180 (18%)` · median 1.4 s `Live`". The incumbent's own target chip (guide §4) appears here only if the segment maps to a unit with a target. Today none does, so none is shown.
+
+### 4.6 Candidate comparison
+
+One **row per catalogue model**, grouped:
+
+1. **Can take this work.** Every catalogue model whose capability flags cover the segment.
+2. **Cannot take this work as configured.** Each with its reason, for example "No tool calling (supports_functions: false)" for `qwen2.5:0.5b` on a tool-using segment. Collapsed to one line with a count. Nothing hidden.
+3. **Simulation only, not in your gateway.** This group appears only on the Locales tab: the pack's regional models (`loc.go:59-87`). No actions.
+
+Columns, per candidate:
+
+| Column | Content |
+|---|---|
+| Model | `model` (mono), provider display name, and a price chip: `Free` for a declared $0, `Unpriced` for `unpriced: true`, nothing otherwise. Capability notes in muted text. |
+| Quality vs today | One line per tier that has evidence, each tagged. See §5.3 for exactly what each line can say. |
+| Cost per 1,000 requests | The candidate's own verbosity times its own prices, per tier. The delta against the incumbent appears only when both sides are above the minimum. `—` for unpriced. `$0.00 Free` for a declared $0. |
+| Speed | Median and p95 seconds, live or shadow only. Simulated speed is not shown, because pack latencies are invented. |
+| Evidence | `n / minimum` per tier, as a meter with a target marker at the minimum (guide §8.5). Below the minimum: "Needs 8 more shadow pairs". |
+| Next step | At most one primary action per row (§6.4). |
+
+Sort order: rows with comparable evidence first, ranked by cost per request with no detectable quality loss; then rows collecting evidence; then rows with none. It never sorts by list price.
+
+Phones (below 768px): the table becomes one card per candidate, keeping the column order as labelled rows. The first column stays visible when the table scrolls on a tablet (guide §7).
+
+### 4.7 "What the quality figure can and cannot show" (a fixed card, collapsed after the first visit)
+
+> **Finished cleanly** is the share of answers that ended normally rather than being cut off or blocked. It cannot see a wrong answer: a confident wrong answer that finishes cleanly scores the same as a right one.
+>
+> **Judged quality** is a second model grading a sample of answers. On a public benchmark of human preferences, our live grader agreed with people on about 71% of the comparisons it decided. A single human reviewer agrees with the majority about 84% of the time, so no grader can be expected to do better than that. Treat a small judged gap as noise.
+>
+> **Shadow preference** asks the grader which of two answers to the same request is better. Ties are reported as ties, never as wins. A forced choice between two answers agrees with people little better than a coin toss on our tests, so a shadow preference near 50% means "no difference we can detect", not "equal".
+>
+> **Reviewer and outcome signals**, where your team or your systems report them, are the strongest evidence of correctness. They are shown separately with their coverage.
+
+Sources: `pkg/clear/efficacy.go` per `model-fit.md` §3 G2 (line 69); `tas-aiqg/validation/RESULTS-W1-judge-vs-human.md` (branch `docs/aiqg-datasets`), via the memo "AIQG efficacy saturation". The figures quoted are the corrected ones: ties counted as abstentions (AIQG-36).
+
+### 4.8 Locale groups (Locales tab)
+
+The guide's three plain-word groups (`DESIGN-GUIDE.md` lines 184-186), mapped one to one from the pack's tiers:
+
+| Group, as printed | Pack tier | Locales (ev-localization v3) |
+|---|---|---|
+| Translates well on any model | `high` | French (Canada), Spanish (US), English (Canada) |
+| Needs a larger or regional model | `mid` | Chinese (Simplified), Chinese (Traditional), Vietnamese (US), Korean (US) |
+| Needs human review whatever the model | `low` | Tagalog (US), Punjabi (Canada), Haitian Creole (US), Inuktitut (Canada) |
+
+Heading note, always shown: "Groups come from the pack's metadata, not from your traffic. All figures below are simulated estimates from the EV Training & Localization pack (v3). Regional models are simulation only: your gateway cannot call them." Under each group: candidate rows with the `Simulated` chip on every number. The "needs human review" group's verdict line is fixed: "Human review is needed whatever the model. The pack routes every output here to review."
+
+A locale group gains a live column only when live events carry a locale label (§6.2, BE-6). Until then the Locales tab has no shadow or experiment actions: a cohort cannot select a locale (§9.4).
+
+### 4.9 Footer note
+
+"Prices are the gateway's current list prices (read <time>). A saving approved today is computed against today's prices." (This becomes "price table v…" once `/v1/pricing` exists, `model-fit.md` §4.6.)
+
+---
+
+## 5. Every figure: source, tier, minimum, empty state
+
+### 5.1 Minimums
+
+| Figure | Tier | Minimum | Source of the minimum | Below it, show |
+|---|---|---|---|---|
+| Output length / cost per request | Live | 100 completed, non-truncated, non-synthetic requests per `(model, segment)` | `DefaultVerbositySampleFloor`, `selection.go:209` | "Needs N more live requests" |
+| Finished cleanly | Live | 200 | `DefaultSignalMinSamples`, `signals.go:155` | same pattern |
+| Judged quality | Live | 200 **judged** samples, not 200 samples | `MinJudgedEfficacy` tests `JudgedSamples`, `signals.go:250-254, 297-304` | "Judged 49 of 200 needed" |
+| Shadow preference | Shadow | 30 decided pairs to show it; to call a difference, the pairs needed for the gap at p < 0.05 (≈150 to separate 60% from 50%) | `minVerdictSamples`, `verdict.go:16`; W1 power note | "Needs 8 more pairs"; "No difference we can detect in 64 pairs; about 150 are needed to detect a 10-point gap" |
+| Shadow cost per request | Shadow | 30 non-truncated replays | `variant_truncated`, `judge.go:641-650` | as above |
+| Speed | Live / Shadow | 30 | same as verdict | "—" with the count |
+| Imported cost / outcome rates | Imported | 30 turns per cell, and the rate shown only with its coverage | no floor exists in `workloadfit`; **new**, D5 | "Not observed" when the signal is absent (`workload_fit.go:22-27`) |
+| Simulated | Simulated | none: always an estimate | — | the estimate, labelled; never "not enough data" |
+
+### 5.2 Cost
+
+`cost_per_request(m, tier) = E_in(segment) · p_in(m) + E_out(m, segment, tier) · p_out(m)`
+
+- `E_out` is the **candidate's own** mean output tokens on that tier: live from `model_verbosity`, shadow from the paired replay usage (`judge.go:648-650`). An output price about 5× the input price (memo "three cost levers") means verbosity decides the bill. The incumbent's length is never assumed for a candidate. `model-fit.md` §4.6 line 380 allows that assumption only when it is labelled; this page does not use it at all, because a labelled guess is still a guess (D2).
+- `E_in` is the segment's input mean. On shadow, both arms answered the same prompt, so `E_in` is shared and the comparison is paired.
+- Prices come from `/v1/capabilities` only. **Do not** read the provider-level `cost_per_1k_tokens`: for `ollama` it reports 0.005 / 0.015, a kind-level default, while the model entry declares $0 (live `/v1/capabilities`, 2026-12-06).
+- `unpriced: true` → `—` and the label "The gateway has no price for this model." A cost delta is never computed for it, and the gateway refuses `EstimateCost` for it anyway (`internal/providers/interfaces.go:66-70`).
+- Declared `$0` → `$0.00` with a `Free` chip. Its delta is shown as "$0 per request, from $0.87 per 1,000". A free model still needs quality evidence before it is called a saving.
+- Model economics' per-request figure today is output-only (`ModelEconomicsPage.tsx:307`). This page includes input. Say so in the footnote, so the two pages do not appear to disagree.
+
+### 5.3 Quality
+
+Each tier shows only what it can measure:
+
+| Tier | Line shown | It can say | It cannot say |
+|---|---|---|---|
+| Live | "Finished cleanly 99%" | truncation, refusals, errors | correctness |
+| Live | "Judged 0.81 (212 judged, 18% of answers)" | the grader's view on a sample; self-judged rows already excluded (`quality.go:197-200`) | human-level judgement; anything for a model the grader also is, since those rows are excluded |
+| Shadow | "Preferred 21 · tied 6 · not preferred 37, of 64" and the derived "no difference we can detect" | head-to-head on identical prompts | correctness; anything downstream of the answer, since the variant's answer is discarded (`model-fit.md` §4.7) |
+| Imported | outcome rates with coverage ("edit applied 92%, on 61% of turns") | objective outcomes for the vendor in the trace | other vendors |
+| Live / reviewer | reviewer reject rate, post-edit distance (real reviewers only) | human judgement | — |
+| Simulated | the pack's quality estimate (0–100) | the pack author's assumption | anything about any model |
+
+**Separation rule.** A comparison line reads "better", "worse" or "no difference we can detect". It reads "better" or "worse" only when the interval on the difference excludes zero: Wilson for proportions, paired sign test or McNemar for shadow pairs, using the decided pairs. Otherwise it reads "No difference we can detect (n=…)", followed by the n needed for a 5- and 10-point gap. Ties are listed and excluded from the test. **Coverage and accuracy are never blended into one figure** (AIQG-36): the number of judged answers and the judged score are always two numbers.
+
+### 5.4 Speed
+
+Median and p95 seconds from live events, or from shadow replays when they record latency. Shadow replays today do not record latency (`replayResult` carries usage and finish reason only, `judge.go:286-290`), so shadow speed is **not available yet**: show "—", "not recorded for replays". This is BE-4.
+
+### 5.5 Grouping provenance
+
+| Grouping | Source | Measured or metadata |
+|---|---|---|
+| Workflow (`single_turn_qa`, `rag`, …) | gateway classification on each event | measured |
+| Workload class, `declared`/`clustered`/`residual_variance` with `separation_evidence` | `go-aiqg-workload`, `workload_class` | measured |
+| Workload class, `global`/`seed` without local evidence | `classes.go:44-45` | **prior**: chip "not tested on your traffic" |
+| Customer label | `workload_label` | the customer's own definition, plus the learner's precision and recall |
+| Locale group | `simulate.LocaleTier` | **pack metadata** |
+
+---
+
+## 6. Backend work
+
+### 6.1 Reused as is
+
+`GET /api/v1/gateway/capabilities`, `GET /model-verbosity`, `GET /model-quality`, `GET /model-fit`, `GET /reviewer-agreement`, `GET /traffic-packs/:pack`, `GET /judge/calibration`, `POST /experiments`, `POST /experiments/:id/transition`, `GET /experiments/:id/results`, `GET /me`. Phase A (§10) uses only these.
+
+### 6.2 New and changed
+
+| # | Item | Size | Notes |
+|---|---|---|---|
+| **BE-1** | **Exclude simulated events from `model_verbosity` and `model_quality`.** Add `AND COALESCE((raw->'data'->>'simulated')::boolean,false) = false` beside the synthetic filter in `internal/store/verbosity.go:121` and `internal/store/quality.go:106`. | **S** | **A prerequisite and a live defect**, §9.1. Independent of this page; ship first. |
+| **BE-2** | `GET /api/v1/lab/model-selection`: the comparison for one segment, server-side join of catalogue × tiers. Gated on `lab_access`. | **M** | Shape below. Reads existing stores. No new tables. |
+| **BE-3** | Shadow aggregate per `(experiment, variant)` reports wins, ties and losses separately, plus the paired token means and the truncated count. Extend `GET /experiments/:id/results` with a `pairwise` block. | **S** | Today `PairwiseWinRate` is a mean of 0/0.5/1 (`experiments.go:331-338`; values `judge.go:630`), so **a tie counts as half a win**. See §9.2. |
+| **BE-4** | Record replay latency in the shadow payload (`shadow.variant_latency_ms`). | **S** (router) | Lets shadow show speed. |
+| **BE-5** | A `simulated` evidence tier for the comparison: aggregate simulated events per `(model, locale tier or workflow)` from `event_metrics` where `simulated = true`, read only by BE-2, **never** written to the routing tables. | **S** | Phase A can read `/reviewer-agreement` simulated `by_tier_model` instead; BE-5 adds cost per request and other packs. |
+| **BE-6** | Read a live locale label: `raw.data.labels.locale` (TAS-Labels, router 5.121.0) beside `raw.data.target_locale` in `internal/timescale/event_dims.go:33`, following the `labelExpr` pattern (`client.go:1946`). | **S** | The only route to a live column on the Locales tab. |
+| **BE-7** | Gate `POST /experiments`, `PATCH /experiments/:id` and `POST /experiments/:id/transition` on `lab_access`, and reject `guardrails.shadow_eval_pct > 0` without it. | **S** | Shadow spends money (§3). |
+| **BE-8** | Fill the `proxy_live` tier of `model_workload_fit` once gateway-side inline classification exists (`model-fit.md` P2/§4.8). | **L** | Not this page's work; until it exists, workload classes have no live column. |
+| **BE-9** | `/v1/pricing` with a price version (`model-fit.md` §4.6). | **M** (router) | Later. The page footnote changes when it lands. |
+
+**BE-2 request:**
+
+```
+GET /api/v1/lab/model-selection
+  ?segment_kind=workflow|workload_class|label|locale_group
+  &segment=<id>                # e.g. single_turn_qa, mid
+  &pack=<pack id>              # locale_group only
+  &days=7                      # 1–30; live and shadow window
+```
+
+**BE-2 response** (every tier block is nullable; a null block means "no evidence on this tier", not zero):
+
+```json
+{
+  "segment": {
+    "kind": "workflow", "id": "single_turn_qa", "label": "Support answers",
+    "grouping_source": "measured",            // measured | label | seed_prior | pack_metadata
+    "requests": 41210, "share_of_spend": 0.62,
+    "uses_tools": false, "uses_structured_output": false
+  },
+  "incumbent": { "provider": "anthropic", "model": "claude-haiku-4-5-20251001", "share": 0.94 },
+  "catalogue": { "available": true, "read_at": "2026-12-06T18:02:11Z", "price_version": null },
+  "gating_tier": "live",
+  "candidates": [
+    {
+      "provider": "openai", "provider_display": "OpenAI", "model": "gpt-5.4-mini",
+      "price": { "status": "priced", "input_per_1k": 0.00075, "output_per_1k": 0.0045 },
+      "fit": { "eligible": true, "reasons": [] },
+      "evidence": {
+        "live": null,
+        "shadow": {
+          "experiment_id": "exp_01J…", "window_days": 7,
+          "pairs": 64, "decided": 58, "preferred": 21, "tied": 6, "not_preferred": 37,
+          "minimum": 30, "enough": true,
+          "comparison": { "verdict": "no_detectable_difference", "p_value": 0.06,
+                          "n_for_10pt_gap": 150, "n_for_5pt_gap": 600 },
+          "mean_input_tokens": 420, "mean_output_tokens": 140, "truncated_excluded": 2,
+          "cost_per_1k_requests_usd": 0.945,
+          "incumbent_cost_per_1k_requests_usd": 0.87,  // paired: control arm, same prompts
+          "latency": null
+        },
+        "imported": null,
+        "simulated": null
+      }
+    },
+    {
+      "provider": "ollama", "provider_display": "Ollama", "model": "qwen2.5:0.5b",
+      "price": { "status": "free", "input_per_1k": 0, "output_per_1k": 0 },
+      "fit": { "eligible": true, "reasons": [], "notes": ["no tool calling", "no structured output"] },
+      "evidence": { "live": { "requests": 5, "minimum": 100, "enough": false, "needed": 95 },
+                    "shadow": null, "imported": null, "simulated": null }
+    },
+    {
+      "provider": "mistral", "model": "mistral-small-latest",
+      "price": { "status": "unpriced" },
+      "fit": { "eligible": true, "reasons": [] },
+      "evidence": { "live": null, "shadow": null, "imported": null, "simulated": null }
+    }
+  ],
+  "minimums": { "live_cost": 100, "live_quality": 200, "live_judged": 200, "shadow_pairs": 30 },
+  "notes": ["route_rule_failover_not_applied"]   // AIQG-134, surfaced where a rule is drafted
+}
+```
+
+Rules the endpoint enforces so the UI cannot get them wrong: it computes no delta across tiers; it computes no cost for `unpriced`; it sends `needed` instead of a value below the minimum (the value is omitted, not zeroed); a simulated block is present only for `pack_metadata` segments or when the tenant has simulated events, and carries `"estimate": true`; and the candidate list is the catalogue at read time, so a model added by ConfigMap appears on the next catalogue refresh (5-minute cache, `provider-credentials.md` §11.1 line 231) with no code change.
+
+### 6.3 Actions: the requests they make
+
+| Action | Request (existing endpoints) | Guard |
+|---|---|---|
+| **Start a shadow comparison** | `POST /experiments` with `{name, cohort: <segment's matcher>, variants: [{key:"control",weight:100},{key:"candidate",weight:0,override:{model}}], guardrails:{shadow_eval_pct: N, max_traffic_pct: 0}}`, then `POST /experiments/:id/transition {to:"dry_run"}` | Dialog: estimated replay spend per day = N% × segment requests/day × candidate cost per request. Shown as "about $X a day, billed to <whose key>". Shows "Unknown, the candidate is unpriced" when unpriced. Confirm button names the spend: "Start shadow, about $1.20 a day". States "Users keep getting answers from claude-haiku-4-5." Refused, with the reason, for a segment whose cohort cannot be expressed (§9.4). |
+| **Start an experiment** | Opens the existing `ExperimentWizard` (`ExperimentsPage` `onLaunch(initial)`) prefilled: cohort, control = incumbent, variant = candidate override. Starts in `draft`. | The wizard's own copy ("An experiment splits live traffic…", `ExperimentWizard.tsx:178`) and the existing `Go live?` confirm (`ExperimentsPage.tsx:283-284`) are reused, not reworded. The Model selection page never transitions to `running` itself. |
+| **Draft a route rule** | Navigates to Govern ▸ Policies, routing tab, with the rule editor (`RoutingManager`, aiqg-ui#143) prefilled: matchers, the candidate as target, `enabled=false`, `mode=disabled`, description citing the evidence (tier, n, date). | Offered **only** when a `live` block (or a completed experiment verdict `promote`) is above minimum. Otherwise the action reads "Draft a route rule: needs live evidence" and explains why. The editor shows: "Saved as a draft. It changes nothing until someone enables it in Govern." **If the draft adds a fallback chain:** "Fallback chains on route rules are saved but not applied today (AIQG-134). Requests will not fail over to this model." |
+
+### 6.4 Which action is primary per row
+
+- No evidence, or below minimum → **Start a shadow comparison** (primary).
+- Shadow above minimum, no detectable quality loss, cheaper → **Start an experiment** (primary); shadow becomes secondary ("Extend shadow").
+- Live or a `promote` verdict → **Draft a route rule** (primary).
+- Unpriced → shadow allowed, with spend "unknown". Experiment allowed. A rule draft is allowed only with live evidence, and the description notes the price is unknown.
+- Cannot take this work, or simulation only → no actions.
+
+---
+
+## 7. States
+
+| State | What shows |
+|---|---|
+| **Loading** | Skeletons in the shape of the picker, the incumbent strip and five candidate rows. No "Loading…" (guide §12). The catalogue and the evidence load separately; the candidate names can render before the numbers. |
+| **No Lab access** | `LabNoAccess`, as on every Lab page. |
+| **Catalogue unreachable** | Dashed withheld card: "The gateway's model list could not be read, so candidates cannot be listed. Measured figures for models you already use are below." The page still shows the incumbent and its live figures. "Try again." Never fall back to a hardcoded list. |
+| **Empty (no evidence for any segment)** | "Nothing has been measured yet. Route traffic through the gateway, import traces in Lab ▸ Imports, or run a pack in Lab ▸ Simulate." Links to each. |
+| **Not enough data** (a cell) | The meter at n / minimum, "Needs 95 more live requests". No value. |
+| **Only simulated** (a segment) | Verdict from §4.2 row 3; every cell has the `Simulated` chip; a violet-outlined band above the table: "Simulated estimates only. Nothing here has been measured on your traffic." No delta to any non-simulated figure. Actions limited to shadow, where a cohort exists. |
+| **An unpriced model** | Price chip `Unpriced`; cost `—` "The gateway has no price for this model"; never `$0`. |
+| **A free model** | `Free` chip; `$0.00`; quality still needs evidence before any "saving" wording. |
+| **A single model** (the catalogue offers one eligible model, or every other is ineligible) | "Your gateway serves one model that can take this work, so there is nothing to compare it with. Add a vendor in the gateway's provider list to compare." The ineligible group is still listed with reasons. |
+| **Incumbent unknown** (segment has no live traffic) | The strip reads "No live traffic in this segment." Candidates show absolute figures per tier with no deltas. |
+| **Stale** | A row marked `stale` (`workload_fit.go:60-64`, `signals.go` `Stale`) shows its figure muted with "measured <date>, not refreshed since". It does not count toward the minimum. |
+| **Error** (the evidence read) | "The comparison could not be read" with "Try again"; the catalogue list stays. |
+| **Simulation off** | The Locales tab still shows the pack's figures if simulated events remain; if they were cleared, it shows the pack's built-in estimates from `loc.go` only, labelled "pack estimate, no simulated traffic in this window". |
+
+---
+
+## 8. UI work
+
+| # | Item | Size |
+|---|---|---|
+| UI-1 | `LabModelsPage` replacing the placeholder (`App.tsx:201`, `lab.ts:70` drop `placeholder`); `modelSelection` Redux slice keyed by `(segment_kind, segment, days)` | M |
+| UI-2 | `EvidenceChip` (four tiers) and `EvidenceMeter` (n / minimum with marker); added to `src/components/ui/` | S |
+| UI-3 | Segment picker (Workloads / Locales) with grouping-source chips | S |
+| UI-4 | Candidate table and phone cards; ineligible and simulation-only groups | M |
+| UI-5 | Quality cell renderer implementing §5.3 (separation wording, ties listed, coverage separate) | S |
+| UI-6 | "What the quality figure can and cannot show" card | S |
+| UI-7 | Shadow dialog with the spend estimate; `shadow_eval_pct` added to `ExperimentGuardrails` (`dashboardApi.ts:2883-2886`) | S |
+| UI-8 | Prefill handoff into `ExperimentWizard` and the Govern rule editor (query-state or a Redux draft; no new pages) | S |
+| UI-9 | (later) "Why?" on a comparison line, after a `model_comparison` Ask subject exists | M (with backend) |
+| UI-10 | Tests: catalogue-driven list (a model added to a capabilities fixture appears with no code change); `unpriced` → `—`; `$0` → Free; below-minimum → no value; no cross-tier delta; contrast pairs for the new chips (`themeContrast.test.ts`) | S |
+
+---
+
+## 9. Findings that change or constrain the design
+
+### 9.1 Simulated events are feeding the routing-gate tables (defect, fix first)
+
+Simulated events carry `data.simulated=true` and deliberately **not** `data.synthetic` (`internal/simulate/spec.go:10-12`), and their `source_app` is `ev-motors-<channel>` (`gen.go:432`), which is not in the synthetic denylist (`go-aiqg-resilience/synthetic.go:46-55`). `verbosity.go:119-123` and `quality.go:104-107` filter only on `synthetic` and the denylist, so simulated events flow into `aiqg.model_verbosity` and `aiqg.model_quality`, which the gateway uses for expected-cost routing and quality floors.
+
+Confirmed in prod on 2026-12-06: tenant `d3ea7d6d…` holds 136,710 simulated events (2026-11-25..12-02) against **3** live events in the last 7 days, and its `model_verbosity` rows include `k-exaone-2.0`, `glm-5.3`, `deepseek-v4-pro`, `qwen3.7-plus` and `HCX-007`, models that exist only in the simulator. `claude-haiku-4-5 / single_turn_qa` shows 36,043 samples, far over both floors. That tenant's expected-cost table is therefore steering on pack estimates. This breaks the rule that only live proxy evidence may gate, and it would make this page show simulated numbers under a `Live` chip. **BE-1 fixes it.**
+
+### 9.2 The shadow win rate counts a tie as half a win
+
+`judge_pairwise` records 0 / 0.5 / 1 (`judge.go:627-630`), and the results handler averages them into `PairwiseWinRate` (`experiments.go:331-338`). The verdict then tests `win_rate − 0.5 ≥ −0.05` for non-inferiority (`verdict.go:156-158, 214`). Ties pull the mean towards 0.5, which is exactly the non-inferior side, so a grader that ties often makes a candidate look safe. This contradicts "ties are not wins". BE-3 reports the three counts. The page tests on decided pairs only. Whether the verdict itself should change is D6.
+
+### 9.3 The verdict ranks pairwise above pointwise; W1 found the reverse
+
+`verdict.go:152-153` orders quality evidence "pairwise shadow-eval > pointwise judge > CLEAR composite". The corrected W1 results find pointwise more accurate on the comparisons it decides (~71% for the live grader, ~90% for `gpt-4o-mini` on ~35% coverage). Pairwise reaches 57.5–60%, which at n=40 cannot be told apart from a coin. Pairwise is still the only option in shadow, where a second answer exists, and the memo calls that use valid. The page therefore uses pairwise for shadow and labels its weakness (§4.7). It does not inherit the verdict's ranking. See D6.
+
+### 9.4 Neither a workload class nor a locale can be selected by a cohort or a rule
+
+Experiment cohorts and route rules share `go-aiqg-matcher`: `model`, `workflow_type`, `source_app`, `vendor`, `url_path` and one `customer_header_match` (`matcher.go:42-54`). Route rules reject `workflow_type` in MVP (`route-rule.md` line 85). So:
+- A **workflow** segment can be a cohort for an experiment. For a rule, it needs the Phase 2 `workflow_type` matcher.
+- A **workload class** cannot be selected at all until gateway-side classification exists (BE-8).
+- A **locale** can be approximated only by `customer_header_match` on `TAS-Labels` with a regex such as `(^|[,;]\s*)locale=(ko-US|vi-US)\b`, and only for callers that send the label.
+
+The page must disable the actions for segments that cannot be expressed, and say why. See D4.
+
+### 9.5 Simulation's model tiers are a hardcoded Claude list, and its regional models are outside the catalogue
+
+`simulate.TierModel` (`spec.go:132-136`) fixes small/mid/large to three Claude models. The regional models (`loc.go:59-87`) are priced from aiqg-import's own table, not the gateway's. That is fine for a pack, which is a fixed scenario, but it means the Locales tab's simulated candidates are **not** catalogue-driven. They are shown in their own "Simulation only" group so constraint 1 holds for everything the page can act on.
+
+### 9.6 The fit table is empty in prod
+
+`aiqg.model_workload_fit` has 0 rows (checked 2026-12-06). The P1 worker exists (`workloadfit/fit.go`) but either has not run for any tenant or has had no imported traces to read. The Imported tier will be empty until it runs. This is worth a backlog check rather than a design change.
+
+### 9.7 Ollama's provider-level default price
+
+`/v1/capabilities` returns `cost_per_1k_tokens: {0.005, 0.015}` at the provider level for `ollama`, while the model declares 0 / 0. Any consumer that falls back to the provider-level figure would price a free model at OpenAI-default rates. This page reads model entries only. The provider-level block deserves a router fix (omit it, or mark it `default`).
+
+### 9.8 The canvas mockup's Model selection frame
+
+The refresh canvas's Lab frame (`project/Lab.dc.html`) has a "Make the winner policy" button. That action is not one of the three allowed, and it implies applying. Its "Quality score" column renders the bound `cost` field. It also names "Claude, large tier", where this design names models from the catalogue. This document supersedes that frame, as the guide's "this guide wins" rule already implies.
+
+### 9.9 "About 84%" is the human ceiling, not the grader
+
+The 84% figure is single-human agreement with the majority (83.9%, CI 76.2–89.4). The live grader reaches about 71% on the comparisons it decides. The copy in §4.7 states both. Quoting "the judge agrees with humans at roughly 84%" would overstate it.
+
+---
+
+## 10. Phasing
+
+| Phase | Ships | Data | Backend | UI | Ends when |
+|---|---|---|---|---|---|
+| **0** | BE-1 (simulated out of routing tables) and BE-7 (Lab gate on experiment writes) | — | S + S | — | `model_verbosity` for the simulated tenant holds no simulator-only models; a non-Lab user gets 403 on experiment create |
+| **A** | The page on **existing endpoints only**: catalogue list with Free / Unpriced / ineligible; Workloads tab by **workflow** with Live cost and quality from `/model-verbosity` + `/model-quality`; Locales tab from the pack + `/reviewer-agreement` simulated `by_tier_model`; experiment prefill; shadow dialog | live per workflow; simulated per locale tier | none beyond phase 0 | UI-1…UI-8, UI-10 (M overall) | Ollama `qwen2.5:0.5b` appears with `Free` and "Needs 95 more live requests" with no code change, and every figure carries a tier chip |
+| **B** | BE-2 (single read), BE-3 (ties separate, paired tokens), BE-4 (replay latency): Shadow column with paired cost and "no detectable difference" | shadow | M + S + S | swap reads to BE-2 (S) | a shadow comparison started from the page produces a decided-pairs line and a paired cost within its window |
+| **C** | BE-5 (simulated tier for any pack), BE-6 (live locale label) | simulated, live locale | S + S | Locales tab live column (S) | a tenant that sends `TAS-Labels: locale=…` sees a Live column on the Locales tab |
+| **D** | Workload classes as segments, after BE-8 and the fit worker running | live per class, imported | L (model-fit P2) | S | a promoted class shows a Live column |
+| **E** | Rule drafts for workflow segments (Phase 2 `workflow_type` matcher), `/v1/pricing` version in the footnote, "Why?" on comparisons | — | M + M | S + M | — |
+
+Phase A is shippable now, after phase 0. It answers the question honestly for workflows and for the localization pack, and it says "not enough data" everywhere else.
+
+---
+
+## 11. Open decisions, each with a recommendation
+
+| # | Decision | Options | Recommendation |
+|---|---|---|---|
+| D1 | Compose in the browser (phase A) or on the server (BE-2)? | UI joins five reads / one endpoint | **Ship A on existing reads, then BE-2.** The server should own the "no cross-tier delta, no value below minimum" rules once there is a shadow tier to join, so the UI cannot get them wrong. |
+| D2 | When a candidate has no measured verbosity, show a list-price cost labelled as an assumption? | `model-fit.md` §4.6 allows it, labelled / show nothing | **Show nothing** ("needs shadow data"). Output is most of the bill, and the whole point of the page is that per-token price misleads. A labelled guess still gets read as a number. |
+| D3 | Who may start a shadow comparison? | any Lab user / admin only | **Any Lab user, server-gated (BE-7), with the spend estimate in the confirm.** Shadow never changes what users see; its risk is money, which the dialog states. Going live stays behind the existing confirm. |
+| D4 | How to select a locale for shadow and rules before a labels matcher exists | `customer_header_match` on `TAS-Labels` / a new `labels` matcher in `go-aiqg-matcher` | **Add a `labels` matcher** (`{key, values[]}`) (M, aether-shared + router + be validation). The header regex works but is brittle, holds only one header, and would be the only matcher a user can mistype into silently matching nothing. Until then, disable locale actions with the reason. |
+| D5 | A minimum for imported-tier rates | none (today) / 30 turns | **30 turns per cell, with coverage always shown.** It matches the verdict's per-arm minimum and stops a three-turn 100% rate. |
+| D6 | Change the verdict's quality ladder and tie handling, or only this page? | page only / also `verdict.go` | **Both, in order.** BE-3 now (report wins, ties and losses; test decided pairs); then a separate verdict PR that stops counting a tie as half a win. A verdict change alters `promote` outcomes for running experiments, so it needs its own review. |
+| D7 | Show candidates the segment cannot use? | hide / list with reason | **List, collapsed, with the reason.** Hiding a model makes "we only have three vendors" indistinguishable from "two cannot do tool calls". |
+| D8 | Default window | 7 / 30 days | **7 days, switchable to 30**, matching `verbosity.go`'s documented default. Do not widen it to make the table look full (routing-measurements memo, finding 3). |
+| D9 | Where a rule draft lives | Govern ▸ Policies routing tab / Lab ▸ Rules | **Govern.** The thing being changed is a route rule, and Lab ▸ Rules is about target tolerances, not routing (`model-fit-ui.md` §6 Q4 reaches the same answer). |
+| D10 | Include the localization pack's regional models at all, since none can be called | include as "Simulation only" / omit | **Include, in their own group.** The guide asks for the pack's real models, and seeing them is the argument for adding one by ConfigMap (R6). They carry no actions. |
+| D11 | Sort order | by cost / by evidence then cost | **Evidence first, then cost per request.** Sorting a candidate with 5 requests above one with 400 because its unproven figure is lower would reward thin data. |
+
+---
+
+## 12. Risks
+
+- **A simulated or prior figure read as a measurement.** Mitigated by the tier chip on every number, the segment's grouping chip, no cross-tier arithmetic, and BE-1. The page cannot be trusted at all until BE-1 ships (§9.1).
+- **"No difference we can detect" read as "equal".** The copy always adds the n and the n needed for a gap.
+- **Shadow spend surprises.** The confirm shows a daily estimate. The experiment's `shadow_eval_pct` caps it. Tenants with only BYOK keys and no stored key are refused, not billed to the gateway key (`judge.go:230, 343`). #184 is still open for the remaining accounting, so the dialog names whose key pays.
+- **The grader shares a family with a candidate.** Self-judged rows are excluded from the judged score (`quality.go:200`). Pairwise shadow on a Claude candidate is graded by the Claude grader. Show "graded by <judge_model>" on shadow lines.
+- **The catalogue changes under a running comparison.** A model removed by ConfigMap keeps its existing evidence rows, marked "no longer in your gateway", with actions removed.
+- **Most cells will be empty for weeks.** That is the honest state (routing-measurements memo). The phase A exit criterion is about labelling, not about filling the table.
+- **The route rule is drafted but never enabled, or enabled with a chain that does not fail over** (AIQG-134). Covered by the draft copy in §6.3.
+
+---
+
+## 13. Related
+
+[`model-fit.md`](./model-fit.md) · [`model-fit-ui.md`](./model-fit-ui.md) · [`routing-decision.md`](./routing-decision.md) §5.4 · [`route-rule.md`](./route-rule.md) · [`provider-credentials.md`](./provider-credentials.md) §11 · [`routing-measurements.md`](./routing-measurements.md) · [`experiment.md`](./experiment.md) · [`response-feedback.md`](./response-feedback.md) · `aiqg-ui/docs/DESIGN-GUIDE.md` §3 "The Lab", §4, §9 "Lab", §12 · `AIQG_UI_REFRESH_PLAN.md` §4a · mockup: `model-selection-lab.mockup.html` (kept outside the repo; published separately)
