@@ -498,6 +498,38 @@ Savings: 69%
 
 ---
 
+## Named Providers: Discovery, BYOK and Failover (Plan #23 R4/R5)
+
+Providers are configured by **name** (`providers.list`, tas-llm-router#290); `kind` (`openai` | `anthropic`) is only the wire protocol. Name is identity for metrics, billing, events, BYOK credentials, route-rule pins, failover chains and selection weights.
+
+### `GET /v1/providers`
+
+Additive field `details` alongside the existing bare `providers` name list:
+
+```json
+{
+  "providers": ["openai", "anthropic", "mistral"],
+  "count": 3,
+  "details": [
+    {"name": "anthropic", "kind": "anthropic", "base_url": "https://api.anthropic.com"},
+    {"name": "mistral", "kind": "openai", "display_name": "Mistral", "base_url": "https://api.mistral.ai/v1"},
+    {"name": "openai", "kind": "openai", "base_url": "https://api.openai.com/v1"}
+  ]
+}
+```
+
+`base_url` is the endpoint the provider calls, with userinfo, query and fragment stripped; kind `openai` bases include the version path, kind `anthropic` bases do not (each SDK's convention). aiqg-dashboard-be reads it to validate provider names and to probe a stored BYOK key; it never forwards `base_url` to a browser.
+
+### BYOK keys are bound to a provider name
+
+A resolved customer key is carried on the request context **bound to the provider name it was resolved for**, and a provider only reads a key bound to its own name. Each fallback provider (the caller's `fallback_config`) and each failover-chain tier gets its own key decision: the tenant's stored key for that provider, else the shared key where the tenant allows it, else — for a BYOK-only tenant — the provider is skipped. A per-request `TAS-Upstream-Authorization` key is for the routed provider only.
+
+### Recording a cross-provider fallback
+
+- Response event (response-event 1.5.0): `vendor`/`model`/`credential_source`/`credential_id` describe the call that served; `routed_vendor` and `fallback_from` (provider names, in order) are present only when a different provider served.
+- Metric: `llm_router_provider_fallback_total{from, to, path, outcome}` — `path` is `request_fallback` or `chain`, `outcome` is `served` or `skipped_byok`.
+- Names from route rules (pin, chain tiers, weight keys) are lower-cased before matching the provider map.
+
 ## Related Documentation
 
 - [Request Format](./request-format.md) - Request structures
