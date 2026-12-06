@@ -1,6 +1,6 @@
 # Lab ▸ Model selection — design
 
-**Date:** 2026-12-06 · **Status:** design; phase 0 (BE-1, BE-7) built in aiqg-dashboard-be#368, not yet deployed · **Route:** `/lab/models` in `aiqg-ui` (a dashed placeholder today) · **Scope:** the page, the reads behind it, and the three actions it may start. Companion to [`model-fit.md`](./model-fit.md) (backend, P0–P5) and [`model-fit-ui.md`](./model-fit-ui.md) (UI).
+**Date:** 2026-12-06 · **Status:** phase 0 (BE-1, BE-7) built in aiqg-dashboard-be#368; phase A live in aiqg-ui 0.46.0; phase B backend (BE-2, BE-3) built in aiqg-dashboard-be#370 and BE-4 in tas-llm-router#295, not yet deployed · **Route:** `/lab/models` in `aiqg-ui` · **Scope:** the page, the reads behind it, and the three actions it may start. Companion to [`model-fit.md`](./model-fit.md) (backend, P0–P5) and [`model-fit-ui.md`](./model-fit-ui.md) (UI).
 
 > **The question the page answers.** *"If this workload moved to model X, what would happen to quality, cost and speed, on our own traffic?"* It answers before anyone switches.
 >
@@ -192,7 +192,7 @@ A locale group gains a live column only when live events carry a locale label (�
 | Output length / cost per request | Live | 100 completed, non-truncated, non-synthetic requests per `(model, segment)` | `DefaultVerbositySampleFloor`, `selection.go:209` | "Needs N more live requests" |
 | Finished cleanly | Live | 200 | `DefaultSignalMinSamples`, `signals.go:155` | same pattern |
 | Judged quality | Live | 200 **judged** samples, not 200 samples | `MinJudgedEfficacy` tests `JudgedSamples`, `signals.go:250-254, 297-304` | "Judged 49 of 200 needed" |
-| Shadow preference | Shadow | 30 decided pairs to show it; to call a difference, the pairs needed for the gap at p < 0.05 (≈150 to separate 60% from 50%) | `minVerdictSamples`, `verdict.go:16`; W1 power note | "Needs 8 more pairs"; "No difference we can detect in 64 pairs; about 150 are needed to detect a 10-point gap" |
+| Shadow preference | Shadow | 30 decided pairs to show it; to call a difference, the decided pairs needed for the gap at p < 0.05 with 80% power: 194 to separate 60% from 50%, 783 for 55% (computed by BE-3; this row said "≈150" before) | `minVerdictSamples`, `verdict.go:16`; `pairwise_stats.go` | "Needs 8 more pairs"; "No difference we can detect in 64 pairs; about 194 decided pairs are needed to detect a 10-point gap" |
 | Shadow cost per request | Shadow | 30 non-truncated replays | `variant_truncated`, `judge.go:641-650` | as above |
 | Speed | Live / Shadow | 30 | same as verdict | "—" with the count |
 | Imported cost / outcome rates | Imported | 30 turns per cell, and the rate shown only with its coverage | no floor exists in `workloadfit`; **new**, D5 | "Not observed" when the signal is absent (`workload_fit.go:22-27`) |
@@ -226,7 +226,7 @@ Each tier shows only what it can measure:
 
 ### 5.4 Speed
 
-Median and p95 seconds from live events, or from shadow replays when they record latency. Shadow replays today do not record latency (`replayResult` carries usage and finish reason only, `judge.go:286-290`), so shadow speed is **not available yet**: show "—", "not recorded for replays". This is BE-4.
+Median and p95 seconds from live events (`end_to_end_ms` of successful requests, BE-2), or from shadow replays when they record latency. Since BE-4 (tas-llm-router#295) each shadow row carries `shadow.variant_latency_ms` (the replay's provider call) and `shadow.control_latency_ms` (control's vendor time on the same prompt, forward to last chunk; it includes retries and fallback, the replay does not). Rows recorded before BE-4 have neither, so an older shadow shows "—", "not recorded for replays" (BE-3 `latency.pairs = 0`).
 
 ### 5.5 Grouping provenance
 
@@ -251,9 +251,9 @@ Median and p95 seconds from live events, or from shadow replays when they record
 | # | Item | Size | Notes |
 |---|---|---|---|
 | **BE-1** ✔ built (aiqg-dashboard-be#368) | **Exclude simulated events from `model_verbosity` and `model_quality`.** Add `AND COALESCE((raw->'data'->>'simulated')::boolean,false) = false` beside the synthetic filter in `internal/store/verbosity.go:121` and `internal/store/quality.go:106`. | **S** | **A prerequisite and a live defect**, §9.1. Independent of this page; ship first. **As built:** the filter is in both stores; the judged-score read also drops `response_feedback.simulated` rows (none are `judge` today); `findings_not_acted_on` drops simulated findings. Refresh already replaced each tenant's rows in one transaction (`DELETE` + `INSERT`), so stored simulator-only rows go on the first tick after deploy, see §9.1. |
-| **BE-2** | `GET /api/v1/lab/model-selection`: the comparison for one segment, server-side join of catalogue × tiers. Gated on `lab_access`. | **M** | Shape below. Reads existing stores. No new tables. |
-| **BE-3** | Shadow aggregate per `(experiment, variant)` reports wins, ties and losses separately, plus the paired token means and the truncated count. Extend `GET /experiments/:id/results` with a `pairwise` block. | **S** | Today `PairwiseWinRate` is a mean of 0/0.5/1 (`experiments.go:331-338`; values `judge.go:630`), so **a tie counts as half a win**. See §9.2. |
-| **BE-4** | Record replay latency in the shadow payload (`shadow.variant_latency_ms`). | **S** (router) | Lets shadow show speed. |
+| **BE-2** ✔ built (aiqg-dashboard-be#370) | `GET /api/v1/lab/model-selection`: the comparison for one segment, server-side join of catalogue × tiers. Gated on `lab_access`. | **M** | Shape below, **as built**. No new tables, no migration. Reads `aiqg.event_metrics` for the chosen window (not the fixed 7-day routing tables), so it serves input + output tokens and latency; the window read is cached 5 minutes per (tenant, days). Classified home-only (realm-role gate). `workload_class` and `label` answer **501** `segment_kind_not_available` with a reason. |
+| **BE-3** ✔ built (aiqg-dashboard-be#370) | Shadow aggregate per `(experiment, variant)` reports wins, ties and losses separately, plus the paired token means and the truncated count. Extend `GET /experiments/:id/results` with a `pairwise` block. | **S** | As built: [`experiment.md`](./experiment.md) "Shadow results". Exact sign test on decided pairs. `PairwiseWinRate` and `verdict.go` unchanged (AIQG-136, D6). |
+| **BE-4** ✔ built (tas-llm-router#295) | Record replay latency in the shadow payload (`shadow.variant_latency_ms`). | **S** (router) | Also `shadow.control_latency_ms`, read from the request's own timing collector. dashboard-be declares both (BE-2 PR), so it must be deployed first for them to be stored; in either order nothing breaks. |
 | **BE-5** | A `simulated` evidence tier for the comparison: aggregate simulated events per `(model, locale tier or workflow)` from `event_metrics` where `simulated = true`, read only by BE-2, **never** written to the routing tables. | **S** | Phase A can read `/reviewer-agreement` simulated `by_tier_model` instead; BE-5 adds cost per request and other packs. |
 | **BE-6** | Read a live locale label: `raw.data.labels.locale` (TAS-Labels, router 5.121.0) beside `raw.data.target_locale` in `internal/timescale/event_dims.go:33`, following the `labelExpr` pattern (`client.go:1946`). | **S** | The only route to a live column on the Locales tab. |
 | **BE-7** ✔ built (aiqg-dashboard-be#368) | Gate `POST /experiments`, `PATCH /experiments/:id` and `POST /experiments/:id/transition` on `lab_access`, and reject `guardrails.shadow_eval_pct > 0` without it. | **S** | Shadow spends money (§3). **As built:** 403 `lab_access_required` (message names `aiqg-lab` and Settings ▸ Admin); the rule is the one `GET /me` reports, shared in `lab_access.go`; a `shadow_eval_pct > 0` refusal names the shadow. `DELETE` (archive) and every read stay ungated. No machine caller uses these writes (Loki, 30 days: none). |
@@ -270,36 +270,59 @@ GET /api/v1/lab/model-selection
   &days=7                      # 1–30; live and shadow window
 ```
 
-**BE-2 response** (every tier block is nullable; a null block means "no evidence on this tier", not zero):
+**BE-2 response, as built** (aiqg-dashboard-be#370, `internal/handlers/model_selection.go`). Every tier block is nullable; null means "no evidence on this tier", not zero. Below a figure's minimum its value keys are **absent** and `needed` says how many more samples it takes. The example is a workflow segment; `//` comments are not part of the JSON.
 
 ```json
 {
   "segment": {
-    "kind": "workflow", "id": "single_turn_qa", "label": "Support answers",
-    "grouping_source": "measured",            // measured | label | seed_prior | pack_metadata
-    "requests": 41210, "share_of_spend": 0.62,
-    "uses_tools": false, "uses_structured_output": false
+    "kind": "workflow", "id": "single_turn_qa", "label": "Quick questions",
+    "grouping_source": "measured",              // measured | pack_metadata
+    "requests": 41210,                          // LIVE requests in the window
+    "simulated_requests": 0,                    // simulated, counted apart
+    "share_of_spend": 0.62,                     // of the tenant's live spend; null with none
+    "uses_tools": false, "tools_share": 0.0,
+    "uses_structured_output": false, "structured_output_share": 0.0,
+    "cohort_expressible": true                  // false + cohort_reason when a cohort cannot select it
   },
-  "incumbent": { "provider": "anthropic", "model": "claude-haiku-4-5-20251001", "share": 0.94 },
+  "segments": [                                 // every segment of this kind with evidence, for the picker
+    { "kind": "workflow", "id": "single_turn_qa", "label": "Quick questions", "grouping_source": "measured",
+      "requests": 41210, "simulated_requests": 0, "share_of_spend": 0.62 }
+  ],
+  "incumbent": {                                // null when the segment has no live traffic
+    "provider": "anthropic", "provider_display": "Anthropic", "model": "claude-haiku-4-5-20251001",
+    "share": 0.94, "requests": 38737, "in_catalogue": true,
+    "price": { "status": "priced", "input_per_1k": 0.001, "output_per_1k": 0.005 },
+    "evidence": { "live": { /* liveBlock, below */ }, "shadow": null, "imported": null, "simulated": null }
+  },
   "catalogue": { "available": true, "read_at": "2026-12-06T18:02:11Z", "price_version": null },
   "gating_tier": "live",
+  "window": { "days": 7, "from": "2026-11-29T18:03:00Z", "to": "2026-12-06T18:03:00Z" },
   "candidates": [
     {
       "provider": "openai", "provider_display": "OpenAI", "model": "gpt-5.4-mini",
+      "group": "can_take_this_work",            // | cannot_take_this_work | not_in_catalogue
+                                                //   | simulation_only | catalogue_unavailable
+      "in_catalogue": true,                     // null when the catalogue could not be read
       "price": { "status": "priced", "input_per_1k": 0.00075, "output_per_1k": 0.0045 },
-      "fit": { "eligible": true, "reasons": [] },
+                                                // status: priced | free (0/0) | unpriced | unknown
+      "fit": { "eligible": true, "reasons": [], "notes": [] },
       "evidence": {
         "live": null,
         "shadow": {
-          "experiment_id": "exp_01J…", "window_days": 7,
+          "experiment_id": "exp_01J…", "experiment_status": "dry_run", "variant": "candidate",
+          "window_days": 7, "other_experiment_ids": [],
           "pairs": 64, "decided": 58, "preferred": 21, "tied": 6, "not_preferred": 37,
-          "minimum": 30, "enough": true,
-          "comparison": { "verdict": "no_detectable_difference", "p_value": 0.06,
-                          "n_for_10pt_gap": 150, "n_for_5pt_gap": 600 },
-          "mean_input_tokens": 420, "mean_output_tokens": 140, "truncated_excluded": 2,
-          "cost_per_1k_requests_usd": 0.945,
-          "incumbent_cost_per_1k_requests_usd": 0.87,  // paired: control arm, same prompts
-          "latency": null
+          "truncated_excluded": 2, "minimum": 30, "enough": true, "needed": 0,
+          "comparison": { "method": "exact_binomial_sign_test", "verdict": "worse", "p_value": 0.0479,
+                          "decided": 58, "n_for_10pt_gap": 194, "n_for_5pt_gap": 783 },
+          "tokens": { "pairs": 60, "minimum": 30, "enough": true, "needed": 0,
+                      "candidate": { "mean_input_tokens": 420, "mean_output_tokens": 140 },
+                      "control":   { "mean_input_tokens": 420, "mean_output_tokens": 150 } },
+          "latency": { "pairs": 0, "minimum": 30, "enough": false, "needed": 30,
+                       "candidate": null, "control": null },
+          "cost": { "cost_per_1k_requests_usd": 0.945,
+                    "control_cost_per_1k_requests_usd": 1.17,
+                    "control_priced_as": "claude-haiku-4-5-20251001" }
         },
         "imported": null,
         "simulated": null
@@ -307,22 +330,60 @@ GET /api/v1/lab/model-selection
     },
     {
       "provider": "ollama", "provider_display": "Ollama", "model": "qwen2.5:0.5b",
+      "group": "can_take_this_work", "in_catalogue": true,
       "price": { "status": "free", "input_per_1k": 0, "output_per_1k": 0 },
-      "fit": { "eligible": true, "reasons": [], "notes": ["no tool calling", "no structured output"] },
-      "evidence": { "live": { "requests": 5, "minimum": 100, "enough": false, "needed": 95 },
-                    "shadow": null, "imported": null, "simulated": null }
-    },
-    {
-      "provider": "mistral", "model": "mistral-small-latest",
-      "price": { "status": "unpriced" },
-      "fit": { "eligible": true, "reasons": [] },
-      "evidence": { "live": null, "shadow": null, "imported": null, "simulated": null }
+      "fit": { "eligible": true, "reasons": [], "notes": ["No tool calling", "No structured output"] },
+      "evidence": {
+        "live": {
+          "requests": 5,
+          "cost":             { "n": 5, "minimum": 100, "enough": false, "needed": 95 },
+          "finished_cleanly": { "n": 5, "minimum": 200, "enough": false, "needed": 195 },
+          "judged":           { "n": 0, "minimum": 200, "enough": false, "needed": 200, "of_answers": 5 },
+          "latency":          { "n": 5, "minimum": 30,  "enough": false, "needed": 25 }
+        },
+        "shadow": null, "imported": null, "simulated": null
+      }
     }
   ],
-  "minimums": { "live_cost": 100, "live_quality": 200, "live_judged": 200, "shadow_pairs": 30 },
-  "notes": ["route_rule_failover_not_applied"]   // AIQG-134, surfaced where a rule is drafted
+  "minimums": { "live_cost": 100, "live_quality": 200, "live_judged": 200, "live_latency": 30,
+                "shadow_pairs": 30, "shadow_cost": 30, "shadow_latency": 30 },
+  "tier_notes": { "imported": "Imported evidence is keyed by workload class (model_workload_fit), not by workflow or locale, so it cannot be shown for this segment.",
+                  "simulated": "This tenant has no simulated events in the window, so there is no simulated tier." },
+  "notes": ["route_rule_failover_not_applied"]
 }
 ```
+
+A live block above its minimums carries the values and, against the incumbent, a same-tier comparison:
+
+```json
+"live": {
+  "requests": 412,
+  "cost": { "n": 380, "minimum": 100, "enough": true, "needed": 0,
+            "mean_input_tokens": 420, "mean_output_tokens": 140, "cost_per_1k_requests_usd": 0.945 },
+  "finished_cleanly": { "n": 412, "minimum": 200, "enough": true, "needed": 0, "value": 0.99, "coverage": 0.97 },
+  "judged": { "n": 212, "minimum": 200, "enough": true, "needed": 0, "value": 0.81, "of_answers": 412 },
+  "latency": { "n": 410, "minimum": 30, "enough": true, "needed": 0, "median_ms": 1400, "p95_ms": 3200 },
+  "vs_incumbent": { "cost_delta": -0.18,
+                    "finished_cleanly": { "verdict": "no_detectable_difference", "n_for_5pt_gap": 1568, "n_for_10pt_gap": 392 },
+                    "judged": { "verdict": "no_detectable_difference", "n_for_5pt_gap": 1568, "n_for_10pt_gap": 392 },
+                    "median_latency_delta": -0.1 }
+}
+```
+
+A simulated block (only for a tenant with simulated events in the window, or a locale group) is `{ "estimate": true, "source": "simulated_events" | "reviewer_agreement" | "pack_estimate", … }` with `requests`, `mean_input_tokens`, `mean_output_tokens`, `cost_per_1k_requests_usd`, `finished_cleanly` from simulated events, or `quality` (0–100), `reject_rate`, `reviewed`, `verdict_n` for a locale group. It has no minimum, no latency and no comparison.
+
+**Where the build differs from the design shape above it, and why:**
+
+- **Per-figure blocks.** `live` is not one flat `{requests, minimum, enough, needed}`: cost, finished cleanly, judged and latency each have their own minimum (100, 200, 200 judged, 30), so each carries its own `n / minimum / enough / needed`.
+- **Shadow nests BE-3's block** (`tokens`, `latency`, `comparison`) rather than flat `mean_*` keys, so the Lab and `GET /experiments/:id/results` share one shape; the paired cost is in `shadow.cost`. `incumbent_cost_per_1k_requests_usd` became `control_cost_per_1k_requests_usd` with `control_priced_as`, because the shadow row records control's tokens but not its model: control is priced at the incumbent's price and the response says so.
+- **Added:** `segments` (so the picker needs no second read), `window`, `group`, `in_catalogue`, `price.status: "unknown"` (a model the catalogue does not list, or a catalogue that could not be read; distinct from the gateway's `unpriced`), `tier_notes` (why a tier is null), `vs_incumbent` (same-tier only), `cohort_expressible`.
+- **`incumbent` carries its own evidence**, so the strip in §4.5 needs nothing else; candidates exclude the incumbent.
+- **`n_for_*_gap`** are 194 / 783 decided pairs (computed), not the "150 / 600" in the earlier example.
+- **Imported is always null** for workflow and locale segments: `model_workload_fit` is keyed by workload class and cannot be keyed by workflow (`tier_notes.imported`).
+- **Fit differs from phase A in one rule:** a segment whose events request structured output (`raw.data.schema_requested`) makes a model without `supports_structured_output` ineligible; phase A only noted it. Tools: phase A inferred them from `agentic`; BE-2 also counts `raw.data.tools_declared`.
+- **Errors:** 400 for a bad `days` (1–30, never clamped), `segment_kind`, `segment` or a missing `pack`; 501 for `workload_class` and `label`; 403 `lab_access_required`; 404 `pack_not_found`; 400 `pack_has_no_locales`; 503 `no_event_source` without Timescale; 500 `model_selection_failed` when the evidence read fails (the UI keeps the catalogue it read from `/gateway/capabilities`).
+
+**Query cost on live volumes** (read-only, 2026-12-06). The window read detoasts each event's payload once to split simulated from live. Largest tenant (`d3ea7d6d…`, 137,337 events in 30 days, 99.5% simulated): **≈2.0 s for 7 days, ≈5.2–5.5 s for 30 days**; the next tenant (635 events): 6–50 ms. The judged and shadow reads on aiqg Postgres: ≤10 ms. Hence the 5-minute per-(tenant, days) cache.
 
 Rules the endpoint enforces so the UI cannot get them wrong: it computes no delta across tiers; it computes no cost for `unpriced`; it sends `needed` instead of a value below the minimum (the value is omitted, not zeroed); a simulated block is present only for `pack_metadata` segments or when the tenant has simulated events, and carries `"estimate": true`; and the candidate list is the catalogue at read time, so a model added by ConfigMap appears on the next catalogue refresh (5-minute cache, `provider-credentials.md` §11.1 line 231) with no code change.
 
@@ -446,7 +507,7 @@ The 84% figure is single-human agreement with the majority (83.9%, CI 76.2–89.
 |---|---|---|---|---|---|
 | **0** ✔ built, aiqg-dashboard-be#368 (not deployed) | BE-1 (simulated out of routing tables) and BE-7 (Lab gate on experiment writes) | — | S + S | — | `model_verbosity` for the simulated tenant holds no simulator-only models; a non-Lab user gets 403 on experiment create |
 | **A** | The page on **existing endpoints only**: catalogue list with Free / Unpriced / ineligible; Workloads tab by **workflow** with Live cost and quality from `/model-verbosity` + `/model-quality`; Locales tab from the pack + `/reviewer-agreement` simulated `by_tier_model`; experiment prefill; shadow dialog | live per workflow; simulated per locale tier | none beyond phase 0 | UI-1…UI-8, UI-10 (M overall) | Ollama `qwen2.5:0.5b` appears with `Free` and "Needs 95 more live requests" with no code change, and every figure carries a tier chip |
-| **B** | BE-2 (single read), BE-3 (ties separate, paired tokens), BE-4 (replay latency): Shadow column with paired cost and "no detectable difference" | shadow | M + S + S | swap reads to BE-2 (S) | a shadow comparison started from the page produces a decided-pairs line and a paired cost within its window |
+| **B** (backend built: aiqg-dashboard-be#370, tas-llm-router#295) | BE-2 (single read), BE-3 (ties separate, paired tokens), BE-4 (replay latency): Shadow column with paired cost and "no detectable difference" | shadow | M + S + S | swap reads to BE-2 (S) | a shadow comparison started from the page produces a decided-pairs line and a paired cost within its window |
 | **C** | BE-5 (simulated tier for any pack), BE-6 (live locale label) | simulated, live locale | S + S | Locales tab live column (S) | a tenant that sends `TAS-Labels: locale=…` sees a Live column on the Locales tab |
 | **D** | Workload classes as segments, after BE-8 and the fit worker running | live per class, imported | L (model-fit P2) | S | a promoted class shows a Live column |
 | **E** | Rule drafts for workflow segments (Phase 2 `workflow_type` matcher), `/v1/pricing` version in the footnote, "Why?" on comparisons | — | M + M | S + M | — |

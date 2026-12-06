@@ -134,6 +134,71 @@ The routes are home-only for the multi-org viewer, so the roles checked are the
 caller's own. The gateway's `GET /internal/experiments` (Internal-Auth) and the
 auto-stop worker (store call, not HTTP) are unaffected.
 
+## Shadow results: the `pairwise` block (model-selection-lab.md BE-3, BE-4)
+
+`GET /experiments/{id}/results` carries, on every non-control variant, a
+`pairwise` block built from that arm's `judge_pairwise` rows (the gateway's
+shadow replays, `response-feedback.md`). It is `null` on the `control` row,
+which every pair is judged against. A shadowed arm with no rows yet gets an
+all-zero block that needs the minimum ("collecting"), not `null`.
+
+```json
+"pairwise": {
+  "pairs": 64,                 // non-truncated comparisons = preferred + tied + not_preferred
+  "decided": 58,               // preferred + not_preferred: ties excluded
+  "preferred": 21,             // the judge preferred the variant (value 1)
+  "tied": 6,                   // value 0.5, reported, never counted as half a win
+  "not_preferred": 37,         // the judge preferred control (value 0)
+  "truncated_excluded": 2,     // variant cut off at the cap: excluded from everything above
+  "minimum": 30, "enough": true, "needed": 0,     // on decided pairs
+  "comparison": {              // null below the minimum
+    "method": "exact_binomial_sign_test",
+    "verdict": "worse",        // better | worse | no_detectable_difference
+    "p_value": 0.0479,
+    "decided": 58,
+    "n_for_10pt_gap": 194,     // decided pairs to detect 60% vs 50%, α 0.05 two-sided, 80% power
+    "n_for_5pt_gap": 783
+  },
+  "tokens": {                  // both arms on the SAME prompts: rows carrying both arms' usage
+    "pairs": 60, "minimum": 30, "enough": true, "needed": 0,
+    "candidate": {"mean_input_tokens": 420, "mean_output_tokens": 140},   // null below minimum
+    "control":   {"mean_input_tokens": 420, "mean_output_tokens": 150}
+  },
+  "latency": {                 // both arms' latency (tas-llm-router BE-4); older rows have none
+    "pairs": 0, "minimum": 30, "enough": false, "needed": 30,
+    "candidate": null,         // {"median_ms": …, "p95_ms": …} once above minimum
+    "control": null
+  }
+}
+```
+
+**The test.** Ties carry no information about which answer is better, so the
+comparison runs on decided pairs only: the exact two-sided binomial sign test of
+P(win) = 0.5, `p = min(1, 2·P(X ≤ min(k, n−k)))`. "better"/"worse" need
+p < 0.05; otherwise "no_detectable_difference", which means the evidence cannot
+separate the arms at this n, not that they are equal. The gap sizes use the
+normal approximation to the one-sample binomial test. Code:
+`aiqg-dashboard-be internal/handlers/pairwise_stats.go`.
+
+**Scope.** Over all of the experiment's shadow rows (no `days` bound), like
+`pairwise_win_rate` and the judge columns beside it; simulated rows excluded.
+
+**`pairwise_win_rate` is unchanged** and is still what the verdict reads. It is
+the mean of the 0/0.5/1 preferences, so a tie counts as half a win and pulls the
+rate towards 0.5, the non-inferior side. Changing the verdict to rank on decided
+pairs, and pointwise above pairwise, is **AIQG-136**, a separate PR
+(model-selection-lab.md D6), because it changes `promote` outcomes for running
+experiments.
+
+**Latency fields on the shadow row.** Since BE-4 the gateway adds
+`shadow.variant_latency_ms` (the replay's provider call) and
+`shadow.control_latency_ms` (control's vendor time on the request the user got,
+from the forward to the vendor to the last chunk, or to the response for a
+non-streamed one; it includes retries and fallback, the replay does not). Each
+is omitted when not measured. dashboard-be stores them only once it declares
+them (`internal_judge.go` `shadowEconomics`), so a router that sends them first
+loses them silently, never errors.
+
 ## Related
 
 - [`response-event.md`](./response-event.md) — `experiment_id`/`experiment_variant` fields.
