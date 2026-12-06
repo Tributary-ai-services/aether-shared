@@ -409,6 +409,8 @@ Four rules make this safe:
    1:1 dollar-versus-quality trade, and it is a no-op when data is thin.
 4. **Exclude synthetic traffic** — demo and experiment traffic must not score a
    vendor, which makes demo-flow attribution on events a prerequisite (§7).
+   Simulated traffic (Simulate volume, `data.simulated`) is excluded on its own
+   marker, since the simulator deliberately never sets `synthetic` (AIQG-135).
 
 **Assurance first.** It is already bucketed on *worst* severity rather than count
 — the code's reasoning is that "one unauthorized disclosure invalidates otherwise

@@ -1,6 +1,6 @@
 # Lab ▸ Model selection — design
 
-**Date:** 2026-12-06 · **Status:** design, nothing built · **Route:** `/lab/models` in `aiqg-ui` (a dashed placeholder today) · **Scope:** the page, the reads behind it, and the three actions it may start. Companion to [`model-fit.md`](./model-fit.md) (backend, P0–P5) and [`model-fit-ui.md`](./model-fit-ui.md) (UI).
+**Date:** 2026-12-06 · **Status:** design; phase 0 (BE-1, BE-7) built in aiqg-dashboard-be#368, not yet deployed · **Route:** `/lab/models` in `aiqg-ui` (a dashed placeholder today) · **Scope:** the page, the reads behind it, and the three actions it may start. Companion to [`model-fit.md`](./model-fit.md) (backend, P0–P5) and [`model-fit-ui.md`](./model-fit-ui.md) (UI).
 
 > **The question the page answers.** *"If this workload moved to model X, what would happen to quality, cost and speed, on our own traffic?"* It answers before anyone switches.
 >
@@ -12,7 +12,7 @@
 
 Pick a **segment**: a workload as the platform already classifies it, or a locale group from a pack. The page lists **every model the gateway catalogue serves**, compares each against the model serving that segment today, and shows quality, cost per request and speed. Each figure sits on one **evidence tier** (live, shadow, imported, simulated), carries its own sample size, and is never blended with another tier. Below the sample minimum, a cell says how much more data it needs instead of showing a number. The page can start three things: a shadow comparison, an experiment, or a route-rule draft that opens in Govern and is not applied.
 
-On today's data the page is mostly honest emptiness, and it is designed to be. As of 2026-12-06 the only tenant with comparison-grade volume has it **because of simulated events**. §9.1 describes a defect that lets those events into the tables that gate live routing; it must be fixed before this page ships.
+On today's data the page is mostly honest emptiness, and it is designed to be. As of 2026-12-06 the only tenant with comparison-grade volume has it **because of simulated events**. §9.1 describes a defect that let those events into the tables that gate live routing; BE-1 fixes it (built, aiqg-dashboard-be#368) and must be deployed before this page ships.
 
 ---
 
@@ -44,7 +44,7 @@ Everything below was checked against `origin/main` on 2026-12-06.
 | Pack locales and tiers | `internal/simulate/loc.go:116-129` (`LocaleTier`: high/mid/low); estimates `loc.go:143-166`; regional models `loc.go:40-87` ("Simulation only: none is in the gateway's routing catalogue", line 41-42) | live (pack metadata) | locale groups |
 | Simulated model tiers mapped to Claude models | `internal/simulate/spec.go:120-136` (`TierModel`) | live | see §9.3 |
 | Imported traces scored and priced separately from gateway events | `internal/handlers/imports_score.go:20-25` (writes `aiqg.imported_event_metrics`, never the gateway hypertable) | live | imported tier |
-| Lab gate | aiqg-ui `src/config/lab.ts:85-121` (`useLabAccess`, `lab_access` from `GET /api/v1/me`, falling back to the admin check); Lab APIs are still gated by tenant only (backlog Plan #23 B7 note) | live | access |
+| Lab gate | aiqg-ui `src/config/lab.ts:85-121` (`useLabAccess`, `lab_access` from `GET /api/v1/me`, falling back to the admin check); experiment writes are server-gated on the same rule since BE-7 (aiqg-dashboard-be#368, `internal/handlers/lab_access.go`); other Lab APIs are gated by tenant only | live (BE-7 built, not deployed) | access |
 | Lab banner text | aiqg-ui `src/components/lab/LabChrome.tsx:19` | live | chrome |
 | The placeholder this replaces | aiqg-ui `src/config/lab.ts:65-71`, `src/App.tsx:201`, `src/pages/lab/LabPlaceholderPage.tsx` | live | — |
 | Route-rule matchers: `url_path`, `source_app`, `vendor`, `model`, `customer_header_match`; `workflow_type` reserved | `route-rule.md` §2 lines 74-86; aether-shared `go-aiqg-matcher/matcher.go:42-54` | live | the draft-a-rule action |
@@ -71,7 +71,7 @@ What it does **not** answer: whether a model is correct on this workload in an a
 
 - **Who:** administrators and holders of `aiqg-lab` (`LAB_ACCESS_TEXT`, `lab.ts:88-89`), typically the ML/AI team and subject-matter experts. A Lab reader evaluating a switch is not necessarily the person allowed to apply one.
 - **The UI gate** is `useLabAccess()` (`lab.ts:106-121`). Anyone else who reaches `/lab/models` gets `LabNoAccess`, as on every Lab page.
-- **The backend gate is weaker than the UI's.** Lab APIs check the tenant only. The new read (§6.2) **must** check `lab_access` on the server, and so must the two writes it leads to: experiment create and transition, which run with `shadow_eval_pct` set. A shadow comparison spends the tenant's money. Recommendation in §11, D3.
+- **The backend gate is weaker than the UI's.** Lab APIs check the tenant only. *(BE-7, built in aiqg-dashboard-be#368, closes this for the experiment writes; BE-2 must still check it.)* The new read (§6.2) **must** check `lab_access` on the server, and so must the two writes it leads to: experiment create and transition, which run with `shadow_eval_pct` set. A shadow comparison spends the tenant's money. Recommendation in §11, D3.
 - **Who can go live.** Starting the `running` transition stays where it is today (the Experiments page and its confirm). Route rules are saved in Govern under that page's own permissions. This page never holds either permission itself.
 
 ---
@@ -250,13 +250,13 @@ Median and p95 seconds from live events, or from shadow replays when they record
 
 | # | Item | Size | Notes |
 |---|---|---|---|
-| **BE-1** | **Exclude simulated events from `model_verbosity` and `model_quality`.** Add `AND COALESCE((raw->'data'->>'simulated')::boolean,false) = false` beside the synthetic filter in `internal/store/verbosity.go:121` and `internal/store/quality.go:106`. | **S** | **A prerequisite and a live defect**, §9.1. Independent of this page; ship first. |
+| **BE-1** ✔ built (aiqg-dashboard-be#368) | **Exclude simulated events from `model_verbosity` and `model_quality`.** Add `AND COALESCE((raw->'data'->>'simulated')::boolean,false) = false` beside the synthetic filter in `internal/store/verbosity.go:121` and `internal/store/quality.go:106`. | **S** | **A prerequisite and a live defect**, §9.1. Independent of this page; ship first. **As built:** the filter is in both stores; the judged-score read also drops `response_feedback.simulated` rows (none are `judge` today); `findings_not_acted_on` drops simulated findings. Refresh already replaced each tenant's rows in one transaction (`DELETE` + `INSERT`), so stored simulator-only rows go on the first tick after deploy, see §9.1. |
 | **BE-2** | `GET /api/v1/lab/model-selection`: the comparison for one segment, server-side join of catalogue × tiers. Gated on `lab_access`. | **M** | Shape below. Reads existing stores. No new tables. |
 | **BE-3** | Shadow aggregate per `(experiment, variant)` reports wins, ties and losses separately, plus the paired token means and the truncated count. Extend `GET /experiments/:id/results` with a `pairwise` block. | **S** | Today `PairwiseWinRate` is a mean of 0/0.5/1 (`experiments.go:331-338`; values `judge.go:630`), so **a tie counts as half a win**. See §9.2. |
 | **BE-4** | Record replay latency in the shadow payload (`shadow.variant_latency_ms`). | **S** (router) | Lets shadow show speed. |
 | **BE-5** | A `simulated` evidence tier for the comparison: aggregate simulated events per `(model, locale tier or workflow)` from `event_metrics` where `simulated = true`, read only by BE-2, **never** written to the routing tables. | **S** | Phase A can read `/reviewer-agreement` simulated `by_tier_model` instead; BE-5 adds cost per request and other packs. |
 | **BE-6** | Read a live locale label: `raw.data.labels.locale` (TAS-Labels, router 5.121.0) beside `raw.data.target_locale` in `internal/timescale/event_dims.go:33`, following the `labelExpr` pattern (`client.go:1946`). | **S** | The only route to a live column on the Locales tab. |
-| **BE-7** | Gate `POST /experiments`, `PATCH /experiments/:id` and `POST /experiments/:id/transition` on `lab_access`, and reject `guardrails.shadow_eval_pct > 0` without it. | **S** | Shadow spends money (§3). |
+| **BE-7** ✔ built (aiqg-dashboard-be#368) | Gate `POST /experiments`, `PATCH /experiments/:id` and `POST /experiments/:id/transition` on `lab_access`, and reject `guardrails.shadow_eval_pct > 0` without it. | **S** | Shadow spends money (§3). **As built:** 403 `lab_access_required` (message names `aiqg-lab` and Settings ▸ Admin); the rule is the one `GET /me` reports, shared in `lab_access.go`; a `shadow_eval_pct > 0` refusal names the shadow. `DELETE` (archive) and every read stay ungated. No machine caller uses these writes (Loki, 30 days: none). |
 | **BE-8** | Fill the `proxy_live` tier of `model_workload_fit` once gateway-side inline classification exists (`model-fit.md` P2/§4.8). | **L** | Not this page's work; until it exists, workload classes have no live column. |
 | **BE-9** | `/v1/pricing` with a price version (`model-fit.md` §4.6). | **M** (router) | Later. The page footnote changes when it lands. |
 
@@ -389,6 +389,18 @@ Simulated events carry `data.simulated=true` and deliberately **not** `data.synt
 
 Confirmed in prod on 2026-12-06: tenant `d3ea7d6d…` holds 136,710 simulated events (2026-11-25..12-02) against **3** live events in the last 7 days, and its `model_verbosity` rows include `k-exaone-2.0`, `glm-5.3`, `deepseek-v4-pro`, `qwen3.7-plus` and `HCX-007`, models that exist only in the simulator. `claude-haiku-4-5 / single_turn_qa` shows 36,043 samples, far over both floors. That tenant's expected-cost table is therefore steering on pack estimates. This breaks the rule that only live proxy evidence may gate, and it would make this page show simulated numbers under a `Live` chip. **BE-1 fixes it.**
 
+**Fix built (aiqg-dashboard-be#368), not yet deployed.** Both stores now drop `data.simulated = true`. The refresh already **replaces** a tenant's rows in one transaction (`DELETE … WHERE tenant_id` then `INSERT`, `verbosity.go` `write`, `quality.go` `write`), and runs even when nothing survives, so the stored simulator-only rows are removed by the first refresh after deploy (the worker ticks at boot, then hourly). Both deployments run the worker, so **both must be rolled**: an old pod still ticking re-inserts the simulated rows within the hour. Live check after the roll (aiqg Postgres; expect zero rows, and at most the live `claude-haiku-4-5` / `single_turn_qa` cell with single-digit samples left):
+
+```sql
+SELECT 'verbosity' t, model, workflow, samples, updated_at FROM aiqg.model_verbosity
+ WHERE tenant_id = 'd3ea7d6d-e72d-4457-93f6-a3c401728434'
+   AND (model IN ('k-exaone-2.0','glm-5.3','deepseek-v4-pro','qwen3.7-plus','HCX-007') OR samples > 100)
+UNION ALL
+SELECT 'quality', model, workflow, samples, updated_at FROM aiqg.model_quality
+ WHERE tenant_id = 'd3ea7d6d-e72d-4457-93f6-a3c401728434'
+   AND (model IN ('k-exaone-2.0','glm-5.3','deepseek-v4-pro','qwen3.7-plus','HCX-007') OR samples > 100);
+```
+
 ### 9.2 The shadow win rate counts a tie as half a win
 
 `judge_pairwise` records 0 / 0.5 / 1 (`judge.go:627-630`), and the results handler averages them into `PairwiseWinRate` (`experiments.go:331-338`). The verdict then tests `win_rate − 0.5 ≥ −0.05` for non-inferiority (`verdict.go:156-158, 214`). Ties pull the mean towards 0.5, which is exactly the non-inferior side, so a grader that ties often makes a candidate look safe. This contradicts "ties are not wins". BE-3 reports the three counts. The page tests on decided pairs only. Whether the verdict itself should change is D6.
@@ -432,7 +444,7 @@ The 84% figure is single-human agreement with the majority (83.9%, CI 76.2–89.
 
 | Phase | Ships | Data | Backend | UI | Ends when |
 |---|---|---|---|---|---|
-| **0** | BE-1 (simulated out of routing tables) and BE-7 (Lab gate on experiment writes) | — | S + S | — | `model_verbosity` for the simulated tenant holds no simulator-only models; a non-Lab user gets 403 on experiment create |
+| **0** ✔ built, aiqg-dashboard-be#368 (not deployed) | BE-1 (simulated out of routing tables) and BE-7 (Lab gate on experiment writes) | — | S + S | — | `model_verbosity` for the simulated tenant holds no simulator-only models; a non-Lab user gets 403 on experiment create |
 | **A** | The page on **existing endpoints only**: catalogue list with Free / Unpriced / ineligible; Workloads tab by **workflow** with Live cost and quality from `/model-verbosity` + `/model-quality`; Locales tab from the pack + `/reviewer-agreement` simulated `by_tier_model`; experiment prefill; shadow dialog | live per workflow; simulated per locale tier | none beyond phase 0 | UI-1…UI-8, UI-10 (M overall) | Ollama `qwen2.5:0.5b` appears with `Free` and "Needs 95 more live requests" with no code change, and every figure carries a tier chip |
 | **B** | BE-2 (single read), BE-3 (ties separate, paired tokens), BE-4 (replay latency): Shadow column with paired cost and "no detectable difference" | shadow | M + S + S | swap reads to BE-2 (S) | a shadow comparison started from the page produces a decided-pairs line and a paired cost within its window |
 | **C** | BE-5 (simulated tier for any pack), BE-6 (live locale label) | simulated, live locale | S + S | Locales tab live column (S) | a tenant that sends `TAS-Labels: locale=…` sees a Live column on the Locales tab |

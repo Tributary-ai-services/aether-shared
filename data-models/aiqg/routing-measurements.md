@@ -189,6 +189,9 @@ SELECT model, COALESCE(NULLIF(workflow,''),'(none)') wf, COUNT(*) n,
  WHERE time > NOW() - INTERVAL '30 days' AND status='success' AND completion_tokens > 0
    AND COALESCE(finish_reason,'') NOT IN ('length')
    AND COALESCE((raw->'data'->>'synthetic')::boolean,false) = false
+   -- Simulate volume's events (data.simulated, never data.synthetic); the
+   -- stores exclude them since AIQG-135 (aiqg-dashboard-be#368).
+   AND COALESCE((raw->'data'->>'simulated')::boolean,false) = false
  GROUP BY 1,2 ORDER BY n DESC;
 
 -- 2: truncation share
