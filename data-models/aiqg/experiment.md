@@ -115,6 +115,25 @@ GET    /internal/experiments?tenant=…       gateway cache-load (Internal-Auth)
 Validation: ≥2 variants, exactly one `control`, weights sum to 100, `max_traffic_pct`
 ≤ tenant ceiling.
 
+**Lab access on writes** (model-selection-lab.md BE-7, aiqg-dashboard-be#368).
+`POST /experiments`, `PATCH /experiments/{id}` and `POST /experiments/{id}/transition`
+need Lab access: the admin role (`ADMIN_MANAGEMENT_ROLE`, default `aiqg-admin`) or
+`LAB_ROLE` (default `aiqg-lab`), the same rule `GET /api/v1/me` reports as
+`lab_access`. A blank setting falls back to the default role, never to everyone.
+Without it the write is refused before any lookup:
+
+```json
+403 {"error":{"code":"lab_access_required",
+      "message":"Creating an experiment needs Lab access (the aiqg-lab role, or an administrator). An administrator can grant aiqg-lab in Settings ▸ Admin."}}
+```
+
+A body whose `guardrails.shadow_eval_pct` is above 0 gets the same code with a
+message naming the shadow comparison, because shadow replays are billed. The
+reads and `DELETE` (archive, which only ever stops an experiment) are not gated.
+The routes are home-only for the multi-org viewer, so the roles checked are the
+caller's own. The gateway's `GET /internal/experiments` (Internal-Auth) and the
+auto-stop worker (store call, not HTTP) are unaffected.
+
 ## Related
 
 - [`response-event.md`](./response-event.md) — `experiment_id`/`experiment_variant` fields.

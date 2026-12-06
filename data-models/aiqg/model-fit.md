@@ -45,7 +45,7 @@ Verified against the repositories, not against prior session notes.
 | Capability | Where | State |
 |---|---|---|
 | Per-request event history (model, tokens, cost, finish reason, CLEAR sub-scores, synthetic marking) | `aiqg.event_metrics` (Timescale) | live |
-| Measured verbosity per `(model, workflow)` — synthetic excluded, truncation excluded, staleness marked, replace-not-upsert | `aiqg-dashboard-be/internal/store/verbosity.go` | live |
+| Measured verbosity per `(model, workflow)` — synthetic and simulated excluded (simulated since AIQG-135), truncation excluded, staleness marked, replace-not-upsert | `aiqg-dashboard-be/internal/store/verbosity.go` | live |
 | Measured CLEAR per `(model, workflow)` — efficacy mean + coverage, worst-case assurance via `MIN` not `AVG` | `internal/store/quality.go` | live |
 | Expected-cost routing, CLEAR-gated selection, hysteresis, chains, constraints | `tas-llm-router/internal/routing/` | merged; abstains on current traffic |
 | Experiment lifecycle `draft → dry_run → running → paused → completed → archived`, JSONB cohort/variants/guardrails, audited transitions | `internal/store/experiments.go` | live |
@@ -339,7 +339,7 @@ CREATE TABLE aiqg.model_workload_fit (
 );
 ```
 
-`outcome_signals` is JSONB rather than fixed columns precisely because the adapter set is open — adding a RAG groundedness signal must not require a migration. `NULL` and `0` stay different facts: a model with no observed edits is not a model whose edits all failed. The `verbosity.go` exclusions apply unchanged (synthetic, truncated, failed).
+`outcome_signals` is JSONB rather than fixed columns precisely because the adapter set is open — adding a RAG groundedness signal must not require a migration. `NULL` and `0` stay different facts: a model with no observed edits is not a model whose edits all failed. The `verbosity.go` exclusions apply unchanged (synthetic, simulated, truncated, failed).
 
 ```sql
 -- events DB (Timescale), hypertable on time — DERIVED signals only.
