@@ -142,8 +142,8 @@ shadow replays, `response-feedback.md`). That includes a variant that is not
 shadowed at all, and a variant seen only in the data (renamed or removed from
 the config). `overlayPairwise` builds a block for every key except `control`.
 An arm with no rows gets an all-zero block that needs the full minimum.
-(The doc comment on `overlayPairwise` says `null` means "not a shadowed arm";
-the code never returns `null` for that case.)
+(The doc comment on `overlayPairwise` used to say `null` means "not a shadowed
+arm"; the code never did that, and the comment was corrected in AIQG-138.)
 
 `pairwise` is `null` only:
 
@@ -214,12 +214,72 @@ normal approximation to the one-sample binomial test. Code:
 **Scope.** Over all of the experiment's shadow rows (no `days` bound), like
 `pairwise_win_rate` and the judge columns beside it; simulated rows excluded.
 
-**`pairwise_win_rate` is unchanged** and is still what the verdict reads. It is
+**`pairwise_win_rate` is deprecated, with its definition unchanged.** It is
 the mean of the 0/0.5/1 preferences, so a tie counts as half a win and pulls the
-rate towards 0.5, the non-inferior side. Changing the verdict to rank on decided
-pairs, and pointwise above pairwise, is **AIQG-136**, a separate PR
-(model-selection-lab.md D6), because it changes `promote` outcomes for running
-experiments.
+rate towards 0.5, the non-inferior side. It stays on the wire for existing
+readers (aiqg-ui's "Win vs ctrl" column), but since AIQG-136 the verdict no
+longer reads it. Read `pairwise` above, and `verdict.variants[].pairwise` below,
+instead. `pairwise_samples` counts every `judge_pairwise` row, ties and
+truncated replays included.
+
+## The verdict (`verdict` on `GET /experiments/{id}/results`)
+
+Per non-control variant, a ship/no-ship recommendation against control:
+`promote` | `hold` | `reject` | `insufficient`. Code:
+`aiqg-dashboard-be internal/handlers/verdict.go` (`evalVariant`,
+`chooseQuality`).
+
+**Gates, in order.**
+
+1. Each arm needs ≥ 30 requests in the `days` window, else `insufficient`.
+2. Quality evidence is chosen by the rule below. If quality is still
+   collecting, `insufficient`.
+3. Quality must be non-inferior: the primary signal's delta ≥ −0.05, and for
+   extraction experiments the CLEAR Efficacy and Assurance deltas too. Else
+   `reject`.
+4. The objective (cost, latency, or savings on a cost basis) must improve by
+   ≥ 5% for `promote`. 5% worse, or flat, is `hold`. A two-sample z-test on the
+   objective mean sets `significance` (`clear` at p < 0.05, else
+   `directional`), and only a `clear` promote is named in the recommendation.
+
+**Quality: pointwise first, pairwise on decided pairs (AIQG-136,
+model-selection-lab.md D6).** The W1 human-agreement study (2026-10-05) found
+pointwise grading more accurate than pairwise on the comparisons each decides
+(~71% for the live grader; pairwise 57.5–60%, indistinguishable from a coin at
+n=40), against a single-human ceiling of about 84%. Until AIQG-136 the verdict
+ranked pairwise first and averaged the preferences with ties as half a win.
+
+| Step | Condition | Primary `quality_metric` | `quality_delta` | Regressed when |
+|---|---|---|---|---|
+| 1 | ≥ 30 judged answers on both arms | `judge` | variant mean − control mean | delta < −0.05 |
+| 2 | step 1 holds and ≥ 30 decided shadow pairs | (pairwise corroborates) | — | sign test `worse` → `hold`, "signals disagree", not `reject` |
+| 3 | step 1 fails, ≥ 30 decided shadow pairs | `pairwise_decided` | preferred / decided − 0.5 | delta < −0.05 **or** sign test `worse` (p < 0.05) |
+| 4 | judged answers on both arms, or any shadow rows, but neither at its minimum | `judge` or `pairwise_decided` | as above, informational | — (`insufficient`, "collecting quality evidence") |
+| 5 | otherwise, CLEAR composite on both arms | `clear_composite` | composite delta / 100 | delta < −0.05 |
+| 6 | otherwise | `none` | 0 | — (promote reads "no quality signal yet") |
+
+Ties never enter the test. An arm whose shadow comparisons are all ties has 0
+decided pairs, so it is collecting (step 4), never non-inferior. Step 4 also
+means a weaker tier does not decide while a stronger one is still collecting.
+
+`quality_metric: "pairwise"` (the half-win mean) is no longer produced;
+`pairwise_decided` is a new value, so no reader sees a redefined number under
+the old name.
+
+**Per-variant fields added by AIQG-136.**
+
+```json
+"judge_variant_samples": 212,  // judged answers behind a judge delta; 0 otherwise
+"judge_control_samples": 230,
+"pairwise": {                  // null when the variant has no shadow rows
+  "role": "corroborating",     // primary | corroborating | not_used
+  "preferred": 21, "tied": 6, "not_preferred": 37,
+  "decided": 58,               // ties excluded
+  "needed": 0,                 // decided pairs still needed for the minimum (30)
+  "separation": "worse",       // better | worse | no_detectable_difference; "" below the minimum
+  "p_value": 0.0479            // exact sign test; −1 when not run
+}
+```
 
 **Latency fields on the shadow row.** Since BE-4 the gateway adds
 `shadow.variant_latency_ms` (the replay's provider call) and
