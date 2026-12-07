@@ -136,11 +136,35 @@ auto-stop worker (store call, not HTTP) are unaffected.
 
 ## Shadow results: the `pairwise` block (model-selection-lab.md BE-3, BE-4)
 
-`GET /experiments/{id}/results` carries, on every non-control variant, a
+`GET /experiments/{id}/results` carries, on **every** non-control variant, a
 `pairwise` block built from that arm's `judge_pairwise` rows (the gateway's
-shadow replays, `response-feedback.md`). It is `null` on the `control` row,
-which every pair is judged against. A shadowed arm with no rows yet gets an
-all-zero block that needs the minimum ("collecting"), not `null`.
+shadow replays, `response-feedback.md`). That includes a variant that is not
+shadowed at all, and a variant seen only in the data (renamed or removed from
+the config). `overlayPairwise` builds a block for every key except `control`.
+An arm with no rows gets an all-zero block that needs the full minimum.
+(The doc comment on `overlayPairwise` says `null` means "not a shadowed arm";
+the code never returns `null` for that case.)
+
+`pairwise` is `null` only:
+
+- on the `control` row, which every pair is judged against;
+- when the pairwise store is not configured;
+- when the pairwise read fails (logged as a warning; the rest of the results
+  are still served).
+
+**An all-zero block does not say whether the arm is shadowed.** "Not shadowed"
+and "shadowed, no rows yet" look the same in the block. Use the experiment's
+own config to tell them apart:
+
+| Experiment | `pairwise` block | Read it as |
+|---|---|---|
+| `guardrails.shadow_eval_pct > 0` | all zero | shadowed, collecting |
+| any | `pairs > 0` | shadowed (the rate may have been set back to 0 since) |
+| `shadow_eval_pct` 0 or absent | all zero | not shadowed |
+
+aiqg-ui uses `guardrails.shadow_eval_pct > 0 || pairs > 0`. An arm whose
+every replay was truncated has `pairs` 0 but `truncated_excluded > 0`, so a
+reader that must not call it "not shadowed" should check that count too.
 
 ```json
 "pairwise": {
@@ -164,13 +188,20 @@ all-zero block that needs the minimum ("collecting"), not `null`.
     "candidate": {"mean_input_tokens": 420, "mean_output_tokens": 140},   // null below minimum
     "control":   {"mean_input_tokens": 420, "mean_output_tokens": 150}
   },
-  "latency": {                 // both arms' latency (tas-llm-router BE-4); older rows have none
-    "pairs": 0, "minimum": 30, "enough": false, "needed": 30,
-    "candidate": null,         // {"median_ms": …, "p95_ms": …} once above minimum
+  "latency": {                 // both arms' latency (tas-llm-router BE-4); always an object
+    "pairs": 0,                // rows carrying BOTH arms' latency; 0 on rows recorded before BE-4
+    "minimum": 30, "enough": false, "needed": 30,
+    "candidate": null,         // {"median_ms": …, "p95_ms": …} once pairs ≥ 30; null until then
     "control": null
   }
 }
 ```
+
+`tokens` and `latency` are always objects, never null, even on an all-zero
+block. Their `candidate` and `control` are null below 30 pairs, and `pairs`
+counts only non-truncated rows carrying both arms' figure, so an experiment
+whose replays predate #183 (tokens) or BE-4 (latency) shows `pairs` 0 there
+however many comparisons it has. `comparison` is null below 30 decided pairs.
 
 **The test.** Ties carry no information about which answer is better, so the
 comparison runs on decided pairs only: the exact two-sided binomial sign test of
