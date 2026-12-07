@@ -279,8 +279,8 @@ GET /api/v1/lab/model-selection
     "grouping_source": "measured",              // measured | pack_metadata
     "requests": 41210,                          // LIVE requests in the window
     "simulated_requests": 0,                    // simulated, counted apart
-    "share_of_spend": 0.62,                     // of the tenant's live spend; null with none
-    "uses_tools": false, "tools_share": 0.0,
+    "share_of_spend": 0.62,                     // of the tenant's live spend; null: see "Nullable fields"
+    "uses_tools": false, "tools_share": 0.0,    // tools_share null with no live requests
     "uses_structured_output": false, "structured_output_share": 0.0,
     "cohort_expressible": true                  // false + cohort_reason when a cohort cannot select it
   },
@@ -300,17 +300,20 @@ GET /api/v1/lab/model-selection
   "candidates": [
     {
       "provider": "openai", "provider_display": "OpenAI", "model": "gpt-5.4-mini",
-      "group": "can_take_this_work",            // | cannot_take_this_work | not_in_catalogue
-                                                //   | simulation_only | catalogue_unavailable
+      "display_name": "GPT-5.4 mini",           // omitted when the catalogue has none
+      "group": "can_take_this_work",            // | catalogue_unavailable | cannot_take_this_work
+                                                //   | not_in_catalogue | simulation_only (served order)
       "in_catalogue": true,                     // null when the catalogue could not be read
       "price": { "status": "priced", "input_per_1k": 0.00075, "output_per_1k": 0.0045 },
-                                                // status: priced | free (0/0) | unpriced | unknown
+                                                // status: priced | free (0/0) | unpriced | unknown;
+                                                // the two prices are omitted for unpriced and unknown
       "fit": { "eligible": true, "reasons": [], "notes": [] },
+                                                // null for catalogue_unavailable and simulation_only
       "evidence": {
         "live": null,
         "shadow": {
           "experiment_id": "exp_01J…", "experiment_status": "dry_run", "variant": "candidate",
-          "window_days": 7, "other_experiment_ids": [],
+          "window_days": 7,                     // other_experiment_ids omitted: only one arm
           "pairs": 64, "decided": 58, "preferred": 21, "tied": 6, "not_preferred": 37,
           "truncated_excluded": 2, "minimum": 30, "enough": true, "needed": 0,
           "comparison": { "method": "exact_binomial_sign_test", "verdict": "worse", "p_value": 0.0479,
@@ -319,10 +322,10 @@ GET /api/v1/lab/model-selection
                       "candidate": { "mean_input_tokens": 420, "mean_output_tokens": 140 },
                       "control":   { "mean_input_tokens": 420, "mean_output_tokens": 150 } },
           "latency": { "pairs": 0, "minimum": 30, "enough": false, "needed": 30,
-                       "candidate": null, "control": null },
+                       "candidate": null, "control": null },   // always an object; arms null below 30 pairs
           "cost": { "cost_per_1k_requests_usd": 0.945,
                     "control_cost_per_1k_requests_usd": 1.17,
-                    "control_priced_as": "claude-haiku-4-5-20251001" }
+                    "control_priced_as": "claude-haiku-4-5-20251001" }   // + "note" when a cost is missing
         },
         "imported": null,
         "simulated": null
@@ -381,7 +384,54 @@ A simulated block (only for a tenant with simulated events in the window, or a l
 - **`n_for_*_gap`** are 194 / 783 decided pairs (computed), not the "150 / 600" in the earlier example.
 - **Imported is always null** for workflow and locale segments: `model_workload_fit` is keyed by workload class and cannot be keyed by workflow (`tier_notes.imported`).
 - **Fit differs from phase A in one rule:** a segment whose events request structured output (`raw.data.schema_requested`) makes a model without `supports_structured_output` ineligible; phase A only noted it. Tools: phase A inferred them from `agentic`; BE-2 also counts `raw.data.tools_declared`.
-- **Errors:** 400 for a bad `days` (1–30, never clamped), `segment_kind`, `segment` or a missing `pack`; 501 for `workload_class` and `label`; 403 `lab_access_required`; 404 `pack_not_found`; 400 `pack_has_no_locales`; 503 `no_event_source` without Timescale; 500 `model_selection_failed` when the evidence read fails (the UI keeps the catalogue it read from `/gateway/capabilities`).
+- **Errors.** Every error body is `{"error": {"code", "message"}}`. The Lab-access check runs first, so a caller without it gets 403 whatever the parameters.
+
+  | Status | `code` | When |
+  |---|---|---|
+  | 403 | `lab_access_required` | no Lab access (`lab_access.go`) |
+  | 400 | `invalid_days` | `days` not a whole number from 1 to 30; never clamped |
+  | 400 | `invalid_segment_kind` | `segment_kind` missing or not one of the four |
+  | 400 | `invalid_segment` | `workflow` without a `segment` parameter (an empty value is allowed: unclassified), or a `locale_group` segment other than `high`, `mid`, `low` |
+  | 400 | `invalid_pack` | `locale_group` without `pack` |
+  | 501 | `segment_kind_not_available` | `workload_class` or `label`; the message gives the reason |
+  | 404 | `pack_not_found` | no traffic pack with that id |
+  | 400 | `pack_has_no_locales` | the pack has no localization use case |
+  | 503 | `no_event_source` | workflow segment, no Timescale configured |
+  | 503 | `packs_unavailable` | locale group, no traffic-pack store configured |
+  | 500 | `model_selection_failed` | workflow: the event or judged read failed. Locale group: the pack read or the simulated reviewer read failed |
+
+  The UI keeps the catalogue it read from `/gateway/capabilities` on a 500. A failed **shadow** lookup (experiments list or pairwise read) is not an error: it is logged as a warning and every candidate's `shadow` is null. The route is registered only when the config database is; without it the path is a 404.
+
+**Field rules the example cannot show** (verified against `internal/handlers/model_selection.go` and `pairwise_stats.go` on aiqg-dashboard-be main):
+
+- **Served group order.** `sortCandidates` ranks `can_take_this_work`, `catalogue_unavailable`, `cannot_take_this_work`, `not_in_catalogue`, `simulation_only`. Within a group: evidence first (comparable, then collecting, then none; simulated evidence never ranks a row). Among comparable rows, no detected quality loss before a detected loss, then cost per request (the live cost, else the shadow cost; used to order only, never subtracted). Among collecting rows, the closest to its minimum first. Ties fall to `provider_display`, `provider`, `model`.
+- **Groups and what they carry.** `catalogue_unavailable` is every measured model when the catalogue could not be read: `in_catalogue` null, `price.status` `unknown`, `fit` null. `not_in_catalogue` is a measured model the catalogue does not list: `in_catalogue` false, `fit` `{eligible: false, reasons: ["No longer in your gateway: …"]}`. `simulation_only` (locale groups only) is a pack model the gateway cannot call: `in_catalogue` false, `fit` null. Without a catalogue, a locale group's pack models are `catalogue_unavailable` instead.
+- **Nullable fields.**
+  - `segment.share_of_spend` (and each `segments[].share_of_spend`) is null when the tenant has no live spend in the window, and always for locale groups.
+  - `segment.tools_share` and `structured_output_share` are null when the segment has no live requests in the window, and always for locale groups.
+  - `catalogue.read_at` is null when `available` is false.
+  - `incumbent.in_catalogue` is null when the catalogue could not be read. `incumbent.provider_display` is `""` when the model is not in the catalogue.
+  - `incumbent.evidence.shadow` is always null.
+- **Omitted, not null.** Absent keys rather than null values:
+  - `candidates[].display_name` is absent when the catalogue has none.
+  - `price.input_per_1k` / `output_per_1k` are absent for `unpriced` and `unknown`.
+  - `live.vs_incumbent` is absent when no figure is comparable (always on the incumbent's own block), and each figure inside it is omitted on its own.
+  - `shadow.other_experiment_ids` is absent when one arm shadows the model.
+  - Every `shadow.cost` key is absent when it has no value.
+  - `finished_cleanly.value` and `coverage` can be absent above the minimum when no answer carries a CLEAR efficacy score. `judged.of_answers` is always present.
+- **`shadow.latency` is always an object.** `candidate` and `control` are null until 30 rows carry both arms' latency (`pairs` counts them). Rows recorded before BE-4 carry none, so `pairs` is 0 on an older experiment. `shadow.tokens` follows the same rule with rows carrying both arms' token usage (#183).
+- **What makes a `shadow` block appear.** An experiment in `dry_run`, `running`, `paused` or `completed` whose cohort `workflow_type` names the segment and which has a non-control variant with `override.model`. The handler does **not** check `guardrails.shadow_eval_pct`, so a live A/B experiment with no shadow rate also yields a block, with `pairs` 0. The arm shown is the one with the most decided pairs in the window (tie: the newest experiment). Its counts are over rows since `window.from`, unlike `GET /experiments/:id/results`, which is unbounded. The unclassified segment (`segment=""`) never has a shadow block.
+- **`shadow.cost.note`** says why a cost is missing. When two reasons apply it is comma-joined, for example `candidate_unpriced,control_unpriced`:
+
+  | Value | Meaning | Keys then absent |
+  |---|---|---|
+  | `needs_more_pairs` | fewer than 30 rows carry both arms' tokens, so there is no paired mean to price | both costs and `control_priced_as` |
+  | `candidate_unpriced` | the candidate's `price.status` is `unpriced` or `unknown` | `cost_per_1k_requests_usd` |
+  | `control_model_unknown` | the segment has no live incumbent, and the shadow row records control's tokens but not its model, so there is nothing to price them at | `control_cost_per_1k_requests_usd`, `control_priced_as` |
+  | `control_unpriced` | the incumbent (whose price control is charged at) is `unpriced` or `unknown` | `control_cost_per_1k_requests_usd`; `control_priced_as` still names the incumbent |
+
+- **Locale-group responses** also carry `segment.pack`, `pack_version`, `locales` (the pack's locales in this tier), `live_locale_labels: false` (BE-6), and `cohort_expressible: false` with a `cohort_reason`. `incumbent` is always null. `segments` lists `high`, `mid` and `low` with `requests` 0. `tier_notes` has `live`, `shadow`, `imported` and `simulated`. Every candidate's `live` and `shadow` are null. `fit` checks only the gateway's `unavailable` status.
+- **Unclassified workflow** (`segment=""`): `cohort_expressible` false with `cohort_reason`.
 
 **Query cost on live volumes** (read-only, 2026-12-06). The window read detoasts each event's payload once to split simulated from live. Largest tenant (`d3ea7d6d…`, 137,337 events in 30 days, 99.5% simulated): **≈2.0 s for 7 days, ≈5.2–5.5 s for 30 days**; the next tenant (635 events): 6–50 ms. The judged and shadow reads on aiqg Postgres: ≤10 ms. Hence the 5-minute per-(tenant, days) cache.
 
