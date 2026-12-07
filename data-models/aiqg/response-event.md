@@ -13,8 +13,8 @@ kafka_topic: tas.aiqg.response.v1
 storage: TimescaleDB hypertable aiqg.response_events
 partition_key: complete_at
 primary_key: (response_event_id, complete_at)
-version: 1.5.0
-last_updated: 2026-12-01
+version: 1.6.0
+last_updated: 2026-12-07
 status: spec draft
 ```
 
@@ -92,6 +92,16 @@ data: <ResponseEvent JSON, see §2.2>
 | `model` | text | No | from req | Denormalized vendor model id (e.g. `gpt-4o-mini`, `claude-haiku-4-5-20251001`). Same source as [[request-event]] `model`; powers per-model rollups in [[aggregated-metrics]] (the `model` scope dimension). |
 | `routed_vendor` | text | No | absent | Present **only** when a provider other than the one routing chose served this response (Plan #23 R5): the provider NAME routing chose. Then `vendor`/`model` name the provider that actually served, which is what cost is priced and billed against. Before 1.5.0 a fallback response kept the routed vendor, so it was priced against the provider that had just failed. |
 | `fallback_from` | text[] | No | absent | Present with `routed_vendor`: every provider NAME that failed, or was skipped (BYOK-only tenant with no stored key for it), before the one that served, in order. Groundwork for B4's "traffic moved to vendor X" feed; also counted on `llm_router_provider_fallback_total{from,to,path,outcome}`. |
+| `requested_model` | text | No | absent | The model the caller asked for: the request body's `model`, before an experiment override, registry resolution or any fallback (1.6.0). Present on every chat request. `requested_model != model` is the filter for "served by something other than what was asked". Same value as [[request-event]] `requested_model`. |
+| `requested_vendor` | text | No | absent | The provider NAME routing chose for the first attempt (1.6.0). Present on every routed request. Unlike `routed_vendor` it is set even when no fallback happened, so it never needs a `vendor` fallback in a query. |
+| `fallback_hops` | object[] | No | absent | Every attempt that did **not** serve, in order, once a fallback was attempted — **including same-provider hops** (a route-rule chain moving `openai/gpt-3.5-turbo` → `openai/gpt-4o-mini`), which `routed_vendor`/`fallback_from` deliberately do not record (1.6.0). Each entry: `provider` (NAME), `model`, `outcome` (`failed` — called and failed; `skipped_limit` — not called, the request exceeds the model's context window; `skipped_byok` — not called, BYOK-only tenant with no stored key for it), and `class` (the failure class that moved routing on: `vendor_error`, `rate_limited`, `context_overflow`, `timeout`, …; absent when not classified). The serving call is `vendor`/`model`. Present whether or not a later hop served, so a request that exhausted its chain says how far it got. |
+| `attempt_count` | int | No | absent | The routing layer's attempt count (1 = clean first try; each chain tier taken adds one). Already the input to the Reliability score; serialized from 1.6.0, when the routing layer reported it (a served request). |
+| `fallback_used` | bool | No | absent | True when a fallback — chain tier or `fallback_config` provider — served (1.6.0). The same value as the `X-TAS-Router-Fallback-Used` response header. |
+| `routing_reason` | text[] | No | absent | The routing decision's reasons, in order — the strategy's reasoning, then one line per chain tier taken or skipped (`fallback tier 1: openai → openai/gpt-4o-mini on context_overflow`), limit adjustments, and why a configured chain did not engage (1.6.0). Recorded on success and failure. |
+
+> **`fallback_from` is unchanged, on purpose (1.6.0).** It stays a list of provider NAMES set only on a provider switch, so a vendor-switch reader (`routed_vendor != ""`) does not start counting model-level hops as vendor switches. Model-level hops are in `fallback_hops`. Read `fallback_hops` for "every hop"; read `routed_vendor`/`fallback_from` for "the vendor changed".
+
+On the Loki line (`aiqg response event`), `requested_model` and `requested_vendor` are promoted when set; `attempt_count` and `fallback_used` whenever the routing layer reported an attempt count; `routing_reason` as one string joined with `; `; and `fallback_hops` as a comma-joined string of `provider/model` entries (outcome and class are in the payload). LogQL's `| json` does not extract arrays, which is why the two lists are joined. The `aiqg request event` line carries `requested_model` and `requested_vendor`. `routed_vendor`/`fallback_from` are promoted exactly as in 1.5.0.
 
 #### Outcome & Status
 
@@ -709,6 +719,7 @@ If `account.compliance_hold = true`, the retention policy on `aiqg.response_even
 | 1.3.0 | 2026-11-21 | Added `tools_schema_bytes`, `tools_offered` (§2, Offered Toolset). `tools_offered` feeds `aiqg.tool_catalogue` (tas-spark-jobs 0.5.0). | Plan #22 T.5/T.7: the never-called report needs what was offered, not only what was called (tas-llm-router#284). |
 | 1.4.0 | 2026-12-01 | Added `labels` (§2, Request Labels) from the `TAS-Labels` header. Reaches `event_metrics.raw` unchanged; no column. | Live traffic needs the free-form labels simulated traffic carries (ev-localization `target_locale` / `content_type` / `risk`, and `channel`). |
 | 1.5.0 | 2026-12-05 | Added `routed_vendor`, `fallback_from` (§2). A cross-provider fallback now restamps `vendor`, `model`, `credential_source` and `credential_id` to the call that served. Additive, omitempty: a response served by its routed provider is byte-identical. | Plan #23 R5 (tas-llm-router): any configured provider can be a fallback target, so the event must say which one served and which ones failed. |
+| 1.6.0 | 2026-12-07 | Added `requested_model`, `requested_vendor`, `fallback_hops`, `attempt_count`, `fallback_used`, `routing_reason` (§2, Routing Attribution). `routed_vendor`/`fallback_from` unchanged. Additive, omitempty. | AIQG-139: a same-provider chain hop (route rule `openai/gpt-3.5-turbo` → `openai/gpt-4o-mini`, live test on router 5.125.0) left no trace — no `routed_vendor`, no `fallback_from`, and both events carried only the served model. |
 
 ### Non-Breaking Change Posture
 

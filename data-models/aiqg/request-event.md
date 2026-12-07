@@ -2,8 +2,8 @@
 
 **Service:** tas-llm-router (AIQG mode) → Kafka → aiqg_aggregator (Spark) → TimescaleDB
 **Storage:** Dual-face — CloudEvent on Kafka topic `tas.aiqg.request.v1`, row in TimescaleDB hypertable `aiqg.request_events`
-**Document version:** v1.1.0
-**Last updated:** 2026-05-31
+**Document version:** v1.2.0
+**Last updated:** 2026-12-07
 **Status:** Initial spec draft
 
 ---
@@ -76,7 +76,9 @@ This document specifies the request event only. The paired response event is doc
 | `received_at` | timestamptz | yes | no | partition column | Hypertable partition column. Gateway-wall-clock time at first byte of inbound request. |
 | `vendor` | enum | yes | no | yes | One of `openai`, `anthropic`. Reserved: `bedrock`, `vertex`, `azure_openai`. See §4.2. |
 | `endpoint` | text | yes | no | yes | Inbound request path, normalized. E.g. `/openai/v1/chat/completions`, `/anthropic/v1/messages`. |
-| `model` | text | yes | no | yes | Vendor model identifier as it appeared in the request body. E.g. `gpt-4o-mini`, `claude-3-7-sonnet-20250219`. |
+| `model` | text | yes | no | yes | Vendor model identifier of the call that **served** the request. E.g. `gpt-4o-mini`, `claude-3-7-sonnet-20250219`. Equal to the request body's model unless a fallback (a route rule's chain tier, or the caller's `fallback_config`) served with another model; since [[response-event]] 1.5.0 a fallback restamps it, and `requested_model` keeps what was asked for. |
+| `requested_model` | text | no | yes | no | The model the caller asked for: the request body's `model`, captured before an experiment override, registry resolution or any fallback. Present on every chat request since v1.2.0; differs from `model` exactly when something other than the requested model served. Same value on the [[response-event]]. Promoted to the Loki line. |
+| `requested_vendor` | text | no | yes | no | The provider NAME routing chose for the first attempt. Present on every routed request since v1.2.0. Differs from `vendor` only after a cross-provider fallback (then it equals the response event's `routed_vendor`). Promoted to the Loki line. |
 | `source_app` | text | no | yes | yes | Derived from the TAS-Auth token's `source_app` claim **or** the customer-supplied `TAS-Source-App` header (header wins if both present). Free-form, max 128 chars. |
 | `labels` | object (string → string) | no | yes | no | The caller's `TAS-Labels` header (`key=value` pairs, `;`- or `,`-separated, repeatable). Key `^[a-z][a-z0-9_]{0,39}$`, value 1–128 printable characters, at most 16, 2048 bytes; a violation is `400`. Own namespace — never overrides a built-in field. Same object on the [[response-event]] (§ Request Labels). |
 | `source_ip` | inet | yes | no | no | Client IP after trusted-proxy header normalization. May be IPv4 or IPv6. |
@@ -685,6 +687,7 @@ Every policy action taken against a request produces an immutable row in [[audit
 | Version | Date | Change | Author |
 |---|---|---|---|
 | v1.0.0 | 2026-05-31 | Initial spec draft. New table, new CloudEvent type, new Kafka topic. Wholly additive — no prior schema exists. | TAS Platform |
+| v1.2.0 | 2026-12-07 | Added `requested_model`, `requested_vendor` (§2.1); `model` documented as the served model. Additive, omitempty. | TAS Platform (AIQG-139) |
 
 ### 11.1 Forward compatibility
 
@@ -772,5 +775,6 @@ Postgres TDE at the volume level is in place via the K3s storage class. Per-colu
 
 | Version | Date | Author | Notes |
 |---|---|---|---|
+| v1.2.0 | 2026-12-07 | TAS Platform | Added `requested_model` and `requested_vendor` (AIQG-139): a same-provider fallback restamps `model`, so the model the caller asked for was lost. |
 | v1.1.0 | 2026-12-01 | TAS Platform | Added `labels` from the `TAS-Labels` header. |
 | v1.0.0 | 2026-05-31 | TAS Platform | Initial spec draft. Defines the dual-face (CloudEvent + TimescaleDB) request envelope, full field reference, lifecycle states, Kafka and Timescale wire formats, examples, and the non-breaking-change guarantees against existing `com.tas.activity.llm.*` events. |

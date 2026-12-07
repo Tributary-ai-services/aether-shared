@@ -335,11 +335,18 @@ BYOK-only account with no stored <provider> key`) — the customer's key for one
 vendor is never sent to another.
 
 **What the event records.** A served tier restamps `vendor` and `model` to the
-tier that served, adds `routed_vendor` and `fallback_from` (every provider that
-failed or was skipped, in order), and `routing_reason` carries
-`fallback tier n: <from> → <provider>/<model> on <class>` per hop; the response
-log line promotes `routed_vendor`/`fallback_from` so B4's vendor-switch feed can
-filter on them. A response a fallback served is not written to the C1/C4 caches,
+tier that served. When the provider changed, it adds `routed_vendor` and
+`fallback_from` (every provider NAME that failed or was skipped, in order); the
+response log line promotes both so B4's vendor-switch feed can filter on them.
+Every hop — same-provider ones included — is in `fallback_hops`
+(`provider`, `model`, `outcome`, `class`), and both events carry
+`requested_model`/`requested_vendor`, so a model-level chain
+(`openai/gpt-3.5-turbo` → `openai/gpt-4o-mini`) is visible as
+`requested_model != model` (AIQG-139, [response-event](./response-event.md)
+1.6.0). `routing_reason` carries `fallback tier n: <from> → <provider>/<model>
+on <class>` per hop, and is on the event and the log line together with
+`attempt_count` and `fallback_used`. `llm_router_provider_fallback_total` stays
+a cross-provider counter: a same-provider hop never increments it. A response a fallback served is not written to the C1/C4 caches,
 whose keys name the routed vendor and requested model.
 
 ### 5.5 `affinity` — three needs, one field
