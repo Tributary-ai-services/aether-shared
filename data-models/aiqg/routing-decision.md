@@ -274,20 +274,23 @@ for how BYOK keys follow each provider through a fallback.
 
 ### 5.4 `fallback.chain` + `constraints`
 
-> **⚠ Found 2026-12-05 (Plan #23 R5 audit): the chain walk is not on the live
-> completion path.** tas-llm-router's walk (`internal/server/fallback.go`
-> `completeWithFallback` → `walkChainFrom`, tas-llm-router#153) is called only
-> from `handleNonStreamingCompletion`, which is reached only from
-> `handleStreamingCompletion`, which nothing calls. Every completion route
-> (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`) goes through
-> `handle{Non,}StreamingCompletionWithRetry`, which knows only the caller's
-> `fallback_config`. The same unreachable function carries step 7's pre-flight
-> limits and output caps and the served-affinity record. So a route rule's
-> `fallback.chain` is validated, resolved and attached to the request, and then
-> never walked. Tracked as a follow-up; wiring it is a behaviour change for
-> every tenant with a chain or limits configured.
+> **Fixed 2026-12-06 (AIQG-134), behind a rollout switch.** The R5 audit
+> (2026-12-05) found the chain walk off the live completion path: tas-llm-router's
+> `completeWithFallback` (#153) — which also carried step 7's limits and output
+> caps and the served-affinity record — was reachable only from a handler nothing
+> called, while every route used a path that knew only the caller's
+> `fallback_config`. Every completion route (`/v1/chat/completions`,
+> `/v1/completions`, `/v1/messages`, `/v1/responses`, buffered and streamed) now
+> runs one function, `execute` (`internal/server/fallback.go`), and a handler test
+> plus a source test fail if a route bypasses it. The rule's chain and limits
+> apply where the gateway's route-rule execution switch is on —
+> `AIQG_ROUTE_RULE_EXECUTION_ENABLED` (every tenant) or
+> `AIQG_ROUTE_RULE_EXECUTION_TENANTS` (listed tenant ids) — and it is **off by
+> default**, because turning it on also checks every request against its model's
+> advertised window and output ceiling, rule or no rule. Constraints and affinity
+> recording are not behind it.
 
-Ordered tiers rather than a boolean, with every entry validated against the
+Ordered tiers rather than a booleanOrdered tiers rather than a boolean, with every entry validated against the
 tenant's compliance constraints at write time.
 
 ```jsonc
@@ -300,6 +303,44 @@ tenant's compliance constraints at write time.
 `constraints` is compliance **as declared**; §5.8's assurance gate is compliance
 **as observed**. Together they make "fallback never crosses a policy boundary"
 enforceable rather than aspirational.
+
+**Precedence over the caller's `fallback_config`.** A request may also carry
+the gateway's older request-level `fallback_config` (walk every other registered
+provider with the caller's model). When a matched rule's chain applies to the
+request, the chain **replaces** `fallback_config`; the two never combine, and
+after an exhausted chain the request fails rather than continuing into
+`fallback_config`. This follows from §4 — resolution decides, and later stages
+may only narrow or replace — and from what each mechanism is: the chain is the
+operator's declared plan (named tiers, each with its own model, advancing only on
+the classes in `fallback.on`), while `fallback_config` advances on any error and
+carries a model the next vendor may not serve. Appending it after the chain would
+extend the operator's plan with targets they never chose, on failures they said
+must not advance. `routing_reason` records `request fallback_config not used:
+this route rule's fallback.chain takes precedence`. With no rule chain applying,
+`fallback_config` runs as before, now also refusing vendors that `constraints`
+deny. The caller's `retry_config` (same target again) still governs the primary
+attempt in both cases.
+
+**Streaming.** Failover is only safe before the first byte reaches the client.
+When there is somewhere to fail over to, a stream attempt is held until the
+vendor's first frame: a refused stream, a first frame that is an error, or a
+stream that closes empty is still a pre-first-byte failure and advances the
+chain. Any other first frame commits the stream; a later error is relayed as the
+dialect's error event and never switches provider mid-answer.
+
+**BYOK.** Each tier on another provider resolves that provider's own key
+(Plan #23 R4): the stored key for it, else the shared key if the tenant allows
+it. A BYOK-only tenant with no key for a tier skips the tier (`skipped tier n:
+BYOK-only account with no stored <provider> key`) — the customer's key for one
+vendor is never sent to another.
+
+**What the event records.** A served tier restamps `vendor` and `model` to the
+tier that served, adds `routed_vendor` and `fallback_from` (every provider that
+failed or was skipped, in order), and `routing_reason` carries
+`fallback tier n: <from> → <provider>/<model> on <class>` per hop; the response
+log line promotes `routed_vendor`/`fallback_from` so B4's vendor-switch feed can
+filter on them. A response a fallback served is not written to the C1/C4 caches,
+whose keys name the routed vendor and requested model.
 
 ### 5.5 `affinity` — three needs, one field
 
