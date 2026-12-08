@@ -1,6 +1,6 @@
 # Lab ▸ Model selection — design
 
-**Date:** 2026-12-06 · **Status:** phase 0 (BE-1, BE-7) built in aiqg-dashboard-be#368; phase A live in aiqg-ui 0.46.0; phase B backend (BE-2, BE-3) built in aiqg-dashboard-be#370 and BE-4 in tas-llm-router#295, not yet deployed · **Route:** `/lab/models` in `aiqg-ui` · **Scope:** the page, the reads behind it, and the three actions it may start. Companion to [`model-fit.md`](./model-fit.md) (backend, P0–P5) and [`model-fit-ui.md`](./model-fit-ui.md) (UI).
+**Date:** 2026-12-06 (phase D plan added 2026-12-08, §10a) · **Status:** phase 0 (BE-1, BE-7) built in aiqg-dashboard-be#368; phase A live in aiqg-ui 0.46.0; phase B backend (BE-2, BE-3) built in aiqg-dashboard-be#370 and BE-4 in tas-llm-router#295, not yet deployed · **Route:** `/lab/models` in `aiqg-ui` · **Scope:** the page, the reads behind it, and the three actions it may start. Companion to [`model-fit.md`](./model-fit.md) (backend, P0–P5) and [`model-fit-ui.md`](./model-fit-ui.md) (UI).
 
 > **The question the page answers.** *"If this workload moved to model X, what would happen to quality, cost and speed, on our own traffic?"* It answers before anyone switches.
 >
@@ -561,6 +561,8 @@ The page must disable the actions for segments that cannot be expressed, and say
 
 `aiqg.model_workload_fit` has 0 rows (checked 2026-12-06). The P1 worker exists (`workloadfit/fit.go`) but either has not run for any tenant or has had no imported traces to read. The Imported tier will be empty until it runs. This is worth a backlog check rather than a design change.
 
+**Answered 2026-12-08 (§10a.2): it has never run, because nothing starts it.** `workloadfit.Computer` is constructed only in its own test; `cmd/server/main.go:526` mounts the read endpoint and never builds the writer. aiqg-dashboard-be's README says so too ("Nothing in this repository populates `model_workload_fit`"). It is not short of input: TAS (`65ea3247`) has 140 imported Claude Code traces (63,776 turns).
+
 ### 9.7 Ollama's provider-level default price
 
 `/v1/capabilities` returns `cost_per_1k_tokens: {0.005, 0.015}` at the provider level for `ollama`, while the model declares 0 / 0. Any consumer that falls back to the provider-level figure would price a free model at OpenAI-default rates. This page reads model entries only. The provider-level block deserves a router fix (omit it, or mark it `default`).
@@ -583,10 +585,130 @@ The 84% figure is single-human agreement with the majority (83.9%, CI 76.2–89.
 | **A** | The page on **existing endpoints only**: catalogue list with Free / Unpriced / ineligible; Workloads tab by **workflow** with Live cost and quality from `/model-verbosity` + `/model-quality`; Locales tab from the pack + `/reviewer-agreement` simulated `by_tier_model`; experiment prefill; shadow dialog | live per workflow; simulated per locale tier | none beyond phase 0 | UI-1…UI-8, UI-10 (M overall) | Ollama `qwen2.5:0.5b` appears with `Free` and "Needs 95 more live requests" with no code change, and every figure carries a tier chip |
 | **B** (backend built: aiqg-dashboard-be#370, tas-llm-router#295) | BE-2 (single read), BE-3 (ties separate, paired tokens), BE-4 (replay latency): Shadow column with paired cost and "no detectable difference" | shadow | M + S + S | swap reads to BE-2 (S) | a shadow comparison started from the page produces a decided-pairs line and a paired cost within its window |
 | **C** ✔ built, aiqg-dashboard-be#374 + aiqg-ui#311 (not deployed) | BE-5 (simulated tier for any pack), BE-6 (live locale label) | simulated, live locale | S + S | Locales tab live column (S) | a tenant that sends `TAS-Labels: locale=…` sees a Live column on the Locales tab |
-| **D** | Workload classes as segments, after BE-8 and the fit worker running | live per class, imported | L (model-fit P2) | S | a promoted class shows a Live column |
+| **D** | Workload classes as segments, after BE-8 and the fit worker running. **Re-planned in §10a** as D0–D3: the Live column needs settled classification, not inline; inline is needed only for the actions | live per class, imported | L (model-fit P2); §10a splits it S + M + M + L | S | a promoted class shows a Live column (§10a.5 splits this: a *seed* class shows a Live column at D1; *promoted* needs D3) |
 | **E** | Rule drafts for workflow segments (Phase 2 `workflow_type` matcher), `/v1/pricing` version in the footnote, "Why?" on comparisons | — | M + M | S + M | — |
 
 Phase A is shippable now, after phase 0. It answers the question honestly for workflows and for the localization pack, and it says "not enough data" everywhere else.
+
+---
+
+## 10a. Phase D plan, measured 2026-12-08
+
+Read-only investigation against aiqg-dashboard-be `origin/main` `14568b5` (0.66.0), tas-llm-router `origin/main` `17eabab` (5.126.0) and aether-shared `origin/main` `b1a9f77`, plus live read-only queries on aiqg Postgres, Timescale `tas_events` and Loki on 2026-12-08. In this section "real" means an event with neither `data.simulated` nor `data.synthetic` set and a `source_app` outside the synthetic denylist (`go-aiqg-resilience/synthetic.go:45-56`).
+
+**The short version.** Three findings change the plan:
+
+1. **The Live column needs settled classification, not inline.** Inline is needed only for the actions.
+2. **The fit worker has never run**, because nothing constructs it.
+3. **No tenant has enough real traffic for any class to reach a minimum.** The three named tenants have no cell near one even at the workflow level, and a class is a subset of a workflow.
+
+Phase D can therefore be built cheaply, but on today's traffic it would show "Needs N more" in every cell. The plan below builds the cheap parts and defers the inline classifier until there is volume for it to serve.
+
+### 10a.1 Where classification happens today
+
+| Mechanism | Where | What it classifies | Runs? | Can it feed a Live column per class? |
+|---|---|---|---|---|
+| **Gateway workflow heuristic** | tas-llm-router `internal/server/server.go:1204` calls `workflow.Classify` (`internal/workflow/classifier.go:95`). Its result goes to the event's `workflow_inferred` (`pkg/aiqg/events/builder.go:759`) | The 6-value workflow enum, first match wins, any tool → `agentic` | **Yes, inline, on every request.** This is the only inline classification the gateway does | No. It is the workflow segment the page already has, not a workload class |
+| **SDLC mode A tagger** | tas-llm-router `internal/sdlctag/sdlctag.go`, called inline at `server.go:1333` | Turn-start flags (booleans, counts) from `go-aiqg-workload.ExtractTurnStart`. Never a class or a turn act | Off by default, globally and per tenant. 1 ms budget (`sdlctag.go:43`), 4 KiB prompt cap (`:58`), trips off after 3 strikes | No, but it is **the precedent for an inline extractor**: budget, cap, panic recovery, trip switch, fail-open |
+| **Seed class space** | aether-shared `go-aiqg-workload/seed.go:65-140`. Nine classes: `code.modification`, `code.discovery`, `code.execution`, `code.orchestration`, `extraction.structured`, `rag.qa`, `summarization`, `conversation`, `single_turn_qa` | Workload classes, all `Origin: seed`, `Status: proposed` (`seed.go:49`) | Called only by `workloadfit` (never run) and by `labelfit` for feature extraction | Yes, given a feature vector per event, which events do not carry (below) |
+| **Labelling loop (`labelfit`)** | aiqg-dashboard-be `internal/labelfit/labelfit.go`. Learns a rule that reproduces an operator's named selection | Customer labels (`segment_kind=label`), not classes | Wired (`cmd/server/main.go:530`), but **0 labels and 0 learned fits in prod** (`aiqg.workload_label`, `aiqg.workload_label_fit`) | Only for label segments, and only once someone labels. A learned rule is never applied to traffic today (README: "No code in this repository reads a stored rule back") |
+| **Fit worker (`workloadfit`)** | `internal/workloadfit/fit.go:62-147`. Seed-assigns imported Claude Code turns, writes the `imported_trace` tier | Classes, settled vantage, imported traces only | **Never.** See §10a.2 | No: imported tier only, single vendor |
+| **SDLC labelling worker (mode C)** | `internal/sdlclabel/worker.go`, started at `cmd/server/main.go:1612` | Imported Claude Code turns on the SDLC axes (activity, turn act), with an LLM reviewer called through the tenant's own gateway | Yes, for TAS: 1,771 `sdlc_turn` rows | No. It uses a different taxonomy, covers imported sessions not gateway requests, and is itself gateway traffic (below) |
+
+**What a stored event lets a classifier see.** `labelfit` builds its gateway `Observation` from token counts, finish reason and attribution only (`labelfit.go:195-210`). Events carry `tools_declared`, `tools_offered` (names, on some events), `schema_requested`, `scan_messages` and `token_accounting`. They carry **no** message count, conversation depth, system-prompt size, retrieval-marker count or called-tool list (TAS events, last 7 days, all `raw.data` keys). Running `SeedSpace().Assign` over today's events would read those absent features as zero. `single_turn_qa` requires `depth = 0`, `message_count ≤ 2` and `retrieval_markers = 0` (`seed.go:140`), so almost everything would land there, and wrongly. The design forbids reading "absent" as "zero" (`classes.go:117-123`). **So an async classifier over events that have already landed cannot be correct for most classes.** The gateway has to stamp the structural features first.
+
+**What "gateway-side inline classification" would have to be.** The design already separates two vantages (`model-fit.md` §4.2, line 159): `inline` runs pre-route and exists for cohort matching and routing, and `settled` runs post-hoc and is used for **all measurement**. A Live column is measurement. BE-8's wording ("once gateway-side inline classification exists") conflates the two. What a Live column needs is:
+
+- **Features stamped by the gateway in its deferred emit**, after the response is served (`internal/middleware/aiqg.go:358`, the same closure as the prompt-cache probe). This adds no request latency. The gateway already holds the decoded request and the response's tool calls there.
+- **Classification off the request path**, by dashboard-be. This is the settled vantage: `proxy_live` evidence, because the source is gateway traffic (`model-fit.md` §4.4).
+
+An inline classifier (pre-route `Space.Assign`) is needed only to make a class **selectable**: a cohort for shadow and experiments, or a matcher for route rules (§9.4). Even inline, the seed classes are only partly evaluable:
+
+- The four coding classes use `FamilyMix`, which inline is computed from *offered* tools (`features.go:216-219, 291`). A coding agent offers the same tool set on every request, so inline cannot tell modification from discovery.
+- `summarization` needs `in_out_ratio`, which is settled-only (`classes.go:124-126`).
+- Only `extraction.structured`, `rag.qa`, `conversation` and `single_turn_qa` are fully evaluable inline.
+
+**Latency and cost.**
+
+| Path | Request latency | Run cost |
+|---|---|---|
+| Deferred stamping | none: it runs after the response is served | a few hundred bytes of JSON per event; `Extract` is a pure function |
+| Settled classification in dashboard-be | none | at current volumes (≤600 real events per tenant per 30 days) negligible. BE-2's window read is already ≈2 s for 7 days on the largest tenant (§6.2) |
+| Inline classifier | the retrieval-marker scan is linear in prompt size, so it needs a cap like sdlctag's 4 KiB. **No benchmark exists for `Extract` or `Assign`** (the only benchmarks are `BenchmarkExtractTurnBoundary` and `BenchmarkExtractActivity`), so the microsecond budget `model-fit.md` §4.8 requires is not yet measured | CPU on every request |
+| LLM classifier per request | network round trip plus vendor latency | a model call per request |
+
+The LLM-per-request option is rejected by design (`model-fit.md` §4.9): it is slower and costlier than the models being compared, and non-deterministic.
+
+### 10a.2 The fit worker
+
+- **Not running, and never has.** `workloadfit.Computer` has no caller outside `fit_test.go`. `cmd/server/main.go:526` mounts `GET /model-fit` and never builds the writer. No CronJob or Deployment runs it: the namespace holds only `aiqg-dashboard-be` (2/2) and `aiqg-dashboard-be-public` (1/1). Loki `{namespace="aiqg"} |~ "(?i)workloadfit|model_workload_fit|workload fit"` returns 0 lines over the last 28 days.
+- **What it has written:** `aiqg.model_workload_fit` holds **0 rows** in every tier and for every tenant. `aiqg.workload_class` also holds 0 rows. `event_workload_class` and `outcome_signal` (`model-fit.md` §4.5) were never created.
+- **What it could write today:** `aiqg.imported_trace` holds TAS (`65ea3247`) **140 `claude_code` traces, 63,776 turns** (2026-11-04..12-08), and the demo tenant (`a689c0b2`) 52 `claude_web` + 2 `claude_code` traces (1,990 turns, 2026-06-23). EV Motors has none.
+- **Its limits once wired:** it writes `imported_trace` only (`fit.go:131, 143`). It classifies with `SeedSpace`, not learned rules (`fit.go:66-69`). It reads at most 1,000 traces per pass (`fit.go:70-73`). Its `WindowDays` is recorded but does not filter (`fit.go:43-46`).
+
+### 10a.3 Real traffic per tenant
+
+Timescale `aiqg.event_metrics`, queried 2026-12-08:
+
+| Tenant | Real, 7 days | Real, 28 days | Largest (model, workflow) cell in 30 days | What the real traffic is |
+|---|---|---|---|---|
+| **EV Motors** `d3ea7d6d` | **3** | 627 | 214 | 621 of the 627 arrived on **2026-11-25** in one seeding burst over 7 models (one day). After that, 3 on 11-28 and 3 on 12-01. Separately: 136,710 simulated events, which never count as live |
+| **Demo** `a689c0b2` | **8** | 12 | 5 | Verification probes: `p1-verify*`, `lab-phase-c-verify`, `aiqg-134-test`, `b4-test` |
+| **TAS** `65ea3247` | **49** | 520 | 399 | 498 of the 520 are `aiqg-sdlc-mode-c`: our own SDLC reviewer, one model, 391 of them `classification_extraction`. The rest are `aiqg-dashboard-be` Ask calls |
+
+Judged samples, real, in `aiqg.response_feedback` (`signal_type=judge`), 30 days / 7 days: EV Motors 110 / 0, TAS 68 / 7, demo 8 / 5.
+
+**Against the page's minimums** (100 for cost, 200 for finished cleanly, 200 *judged*, per `(model, segment)`, 7-day default window, D8):
+
+- **Workflow level.** No tenant has any cell above 100 in 7 days.
+- **30-day window.** Only two cells reach the cost floor:
+  - EV Motors' burst cell (214). It ages out of the window on 2026-12-25.
+  - TAS's reviewer cell (399). It is a single model, so there is nothing to compare it with, and it is our own labelling job, not customer workload.
+- **Class level.** A class splits a workflow, so its counts can only be lower. **No class would clear any minimum for any of the three tenants.** No tenant comes close on judged quality.
+
+**Every class row would read "Needs N more".** That is honest and the page is built for it (§12, "Most cells will be empty for weeks"). But it means the inline classifier, the L-sized item, buys nothing visible until some tenant sends about 100 real requests per class per week.
+
+**"A promoted class" cannot exist on the current path.** All nine seed classes are `proposed`, and promotion needs the separation test (`model-fit.md` §4.2). The randomised form of that test is an experiment whose cohort is the parent class, stratified by sub-class, so it needs class-selectable cohorts, which means inline classification. The observational form may rank splits but never settle one. **The phase D exit criterion is therefore split below:** a *seed* class shows a Live column (D1); a *promoted* class shows one (D3).
+
+### 10a.4 Options
+
+| # | Option | What to build | Repos | Size | Risk | What the page then shows |
+|---|---|---|---|---|---|---|
+| **O1** | **Wire the fit worker** (imported tier) | Construct `workloadfit.Computer` on a ticker for opted-in tenants. BE-2 accepts `segment_kind=workload_class` and reads `model_workload_fit` for its Imported block; Live stays null with a `tier_notes.live` reason. Add D5's 30-turn floor | aiqg-dashboard-be | **S** | Low. A Claude-only corpus read as a comparison: mitigated by the Imported chip, which "may not justify a switch" (§4.4) | Workloads tab lists seed classes for TAS with an **Imported** column (Claude Code turns per class, tokens, outcome rates with coverage). No Live column. The 501 goes away for tenants with traces |
+| **O2** | **Stamp features in the deferred emit; classify in BE-2 at read time** | Router: build a structural `Observation` (message count, depth, offered and called tools, schema, retrieval-marker count, system-prompt bucket, cache tokens) and stamp `workload.Features` plus `ExtractorVersion` on the response event, in the deferred closure, **settled vantage**. aether-shared: a stable JSON shape for `Features`, plus a round-trip test. dashboard-be: BE-2's window read assigns `SeedSpace` per event and groups by `(class_id, class_space_version)`, with the existing exclusions and minimums. **No new table** | tas-llm-router, aether-shared, aiqg-dashboard-be | **M** (router S, shared S, be M) | Low. Zero request latency. **Forward-only:** events before the deploy have no features and are shown as "not classified", never guessed. Payload bytes per event grow. Inline and settled must never be mixed (`features.go` `Vantage`) | A **Live column per seed class**, chipped "Seed prior, not tested on your traffic" (§4.3), per-figure `needed`. On today's traffic: every cell below its minimum. Actions disabled with `cohort_expressible: false` ("a class cannot be selected by a cohort yet") |
+| **O3** | **Async classify worker → `proxy_live` fit rows** (`model-fit.md` §4.5/§4.8 as designed) | O2's stamping, plus migrations for `event_workload_class` and the `proxy_live` writer, and a classify worker. Run it **in-process on an hourly ticker** like the verbosity refresh, not as the separate deployment §4.8 proposes; that can wait for real volume | as O2 | **M–L** | Medium. A new hypertable and a second copy of the class assignment that must stay in step with BE-2 | Same as O2, plus persisted rows that `CheaperModelAvailable` (P2) and `GET /model-fit` can read without a window scan |
+| **O4** | **Reuse the labelling-loop classifier** for `segment_kind=label` | Apply each label's latest learned rule (`workload_label_fit`) to events in BE-2's window. Learned rules mostly test attribution (`Local`: source app, agent, model), which stored events already carry, so this works without O2 for attribution rules | aiqg-dashboard-be | **S–M** | Low technically. **No value until a tenant labels: 0 labels in prod.** A rule that restates the filter (`RestatesFilter`) is the common case and must not be presented as discovery | A **Live column per customer label**, chip `Your label` with the learner's precision/recall. Not a workload class |
+| **O5** | **Inline classifier + `workload_class` matcher** | Router: pre-route `Extract` + `Assign` over a cached compiled class space, with an `sdlctag`-style budget, cap, trip switch and off-by-default flag; a benchmark guarding the budget. go-aiqg-matcher: a `workload_class` field. dashboard-be: cohort validation, then the separation test (P4) | tas-llm-router, aether-shared, aiqg-dashboard-be | **L** | Medium–high. It is on the hot path. Inline and settled disagree by construction for coding classes and `summarization` (§10a.1), so cohorts are populated by one definition and judged by another unless `classdrift` watches it | Shadow, experiment and rule-draft actions on class segments; after a separation test, a **promoted** class |
+| — | Mode C (SDLC) labeller | — | — | — | — | Not an option: different taxonomy, imported sessions only, LLM in the loop. Its own calls are most of TAS's "real" gateway traffic |
+
+### 10a.5 Recommendation
+
+Build the cheap measurement path now and the inline classifier only when volume exists. Rename the exit criterion so it can be met.
+
+| Phase | Ships | Options | Size | Ends when |
+|---|---|---|---|---|
+| **D0** | Wire the fit worker; class segments in BE-2 with the Imported tier; UI drops the "not available yet" state for classes on tenants with traces | O1 | **S** | `model_workload_fit` holds `imported_trace` rows for TAS, and `/lab/models?segment_kind=workload_class` shows an Imported column for at least one seed class |
+| **D1** | Gateway stamps settled features in the deferred emit; BE-2 classifies at read time; label segments use their learned rules | O2 + O4 | **M** (+ S–M) | **A seed class shows a Live column** (most likely reading "Needs N more"), chipped as a prior. A tenant's labelled segment shows a Live column the day it is labelled |
+| **D2** | Persist `proxy_live` fit rows when a reader other than this page needs them (P2 `CheaperModelAvailable`) | O3 | **M** | `GET /model-fit` returns `proxy_live` rows that match BE-2's figures for the same window |
+| **D3** | Inline classifier for the four inline-evaluable classes, the `workload_class` matcher, then the separation test. **Gate: one tenant with ≥100 real requests per class per week**, which none has on 2026-12-08 | O5 | **L** | **A promoted class shows a Live column**, and its actions are enabled |
+
+Why this order:
+
+- **D0 is a half-day of wiring.** It makes §9.6 stop being a mystery and exercises the class path on real (imported) data.
+- **D1 answers BE-8's actual need.** It meets it without touching the request path, by the design's own rule that the settled vantage does measurement (`model-fit.md` line 159).
+- **D3 is the only L item.** Its value (actions, promotion) needs volume that does not exist. Building it now would put a hot-path change in front of zero cells that could use it.
+
+Changes this implies elsewhere:
+
+- **BE-8** should read: "Fill the `proxy_live` tier from settled classification of gateway events (D1/D2). Inline classification (D3) is required only to select a class in a cohort or rule."
+- **§10's phase D row** is replaced by D0–D3 above.
+- **§9.4 stands.** A class segment is `cohort_expressible: false` until D3.
+
+**What remains unknown.**
+
+- `Extract`'s and `Assign`'s cost per request is unmeasured. A benchmark is a D3 prerequisite.
+- How much payload growth O2 costs per event depends on the tool-name set. It should be measured on the first deploy.
+- EV Motors' 2026-11-25 burst was real gateway traffic but generated. Whether it should count as "real" for a demo is a product call this section does not make.
 
 ---
 
