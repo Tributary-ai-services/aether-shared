@@ -615,6 +615,25 @@ Three things differ from the first draft of this section, and why:
 - **Viewer scoping:** the dashboard passes the viewer's scope (the orgs and teams D7 gives them, and D11's person rule) into every tool call as a filter; a question about several orgs runs one tool call per org tenant (§5.4); a viewer cannot ask their way into a unit or person view their Home would not show. Tenant isolation is still enforced by the `aiqg_mcp` views, independently.
 - **Provenance:** every answer lists the tools called, their arguments (time window, filters) and row counts under "How I got this". No answer without at least one tool call; if the tools cannot answer, Ask says which data is missing rather than guessing.
 - **Actions on an answer:** Pin to Home (`aiqg.home_pin`: viewer, question, tool calls, chart spec), Show as view (opens the same query as a table/chart), Forward (§9.3, snapshotting the answer).
+- **"Why?" (Plan #23 B8, as built).** `POST /api/v1/ask` takes an optional `subject` beside `question` and `scope`, so an answer starts from one Home row's evidence:
+
+  ```json
+  {"question": "Why is Quality off target for Payments?", "scope": "<unit id or empty>",
+   "subject": {"kind": "unit_metric", "unit_id": "<id>", "metric": "quality"}}
+  ```
+
+  | `kind` | Fields | Evidence (the answer's first step) |
+  |---|---|---|
+  | `unit_metric` | `unit_id` (`""` = the org's own row), `metric` (`spend`, `speed`, `quality`, `data_safety`, `uptime`, `overall`) | tool `unit_status` `{unit, metric}`: one row with the unit's name, status, value, target and target period, the reason, and drift (`direction`, `pct`, `current`, `previous`, `window_days`, `basis`) as `/metrics/units` computes them |
+  | `unit` | `unit_id` | tool `unit_status` `{unit}`: the same, one row per metric |
+  | `suggestion` | `suggestion_id` | tool `suggestion` `{suggestion_id}`: title, detail, severity, state, rule, subject, provenance, times and the stored evidence |
+
+  - A malformed subject (another kind, a missing or extra field, an unknown metric) is `400 invalid_subject`.
+  - Visibility uses Ask's rules: a plain member may name their own teams and those under them, never the org's row or `(no team)`; ids only, never names. A suggestion must belong to the active tenant, as `GET /suggestions` reads it. Anything else is `404 subject_not_found`, the same answer as a row that does not exist, so a "Why?" never confirms that something outside the caller's view exists.
+  - The evidence is read before a token is issued or the model is called. It is shown to the model as a tool call it already made, and recorded as the answer's first step, so "How we know" lists it like any lookup and it grounds the answer. A pin of a "Why?" answer re-runs it under the viewer's standing at that time.
+  - For uptime, drift's `basis` is `error_rate`: `current` and `previous` are uptime percentages, `pct` is the change in the error rate.
+  - The subject is stored with the ask (`aiqg.ask_log.subject JSONB`, migration `079`, NULL for an ordinary question). It is echoed as `subject` in the `POST` response, in `GET /api/v1/ask`, and on a pin (read through its ask). It is absent when there is none.
+  - With no subject, nothing changes: the same tools, the same messages, the same response. Budgets and `ASK_ENABLED` are unchanged.
 - **Tools needed beyond Plan #20 Phase 1** (`usage_timeseries`, `cost_breakdown`): quality/CLEAR by unit, data exposure by app and data type, follow-up list, and unit tree. These are Plan #20 Phase 1 work, built here as the first consumer.
 
 ---
@@ -796,7 +815,7 @@ CREATE TABLE aiqg.mcp_connection (
 | GET | `/api/v1/followups/:id` | sender, recipient, cc; `aiqg-admin` read-only — with the frozen view |
 | POST | `/api/v1/followups/:id/events` | recipient, cc or sender |
 | GET / PUT | `/api/v1/org/person-visibility` (`PERSON_VISIBILITY_SETTING_ENABLED`) | GET: org member. PUT: the org's owner only (§12) |
-| POST | `/api/v1/ask` (streamed) | org member, viewer-scoped |
+| POST | `/api/v1/ask` (whole answers; optional `subject` for "Why?", §9.4) | org member or any team's member, viewer-scoped; a subject outside the view is 404 |
 | GET / POST / DELETE | `/api/v1/home/pins` | the viewer |
 | GET / PUT / DELETE | `/api/v1/home/layout` (resolved layout; PUT writes the viewer's own; DELETE or a null layout resets) | the viewer |
 | PUT / DELETE | `/api/v1/org/home-default` | org owner (role `owner` on the org row; fail-closed audit) |
