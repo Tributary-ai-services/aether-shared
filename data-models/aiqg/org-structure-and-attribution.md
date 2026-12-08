@@ -820,6 +820,7 @@ CREATE TABLE aiqg.mcp_connection (
 | GET / PUT / DELETE | `/api/v1/home/layout` (resolved layout; PUT writes the viewer's own; DELETE or a null layout resets) | the viewer |
 | PUT / DELETE | `/api/v1/org/home-default` | org owner (role `owner` on the org row; fail-closed audit) |
 | GET | `/api/v1/metrics/adoption`, `/metrics/vendor-mix`, `/metrics/compliance-posture`, `/metrics/visibility` (Home widget drills, §11.1) | org member |
+| GET | `/api/v1/metrics/vendor-switches` (live failovers grouped per day, Plan #23 B4; same window, scope and gate as the drills) | org member |
 | GET | `/api/v1/imports/counts?period=` (imported traces by source) | signed-in tenant user |
 | GET | `/api/v1/mcp/servers` (platform servers plus the tenant's own, with health, tools and owning team) | org member |
 | POST / PUT / DELETE | `/api/v1/mcp/servers[/:id]` | org owner/admin; the owning team's manager for PUT (§9.6) |
@@ -1015,13 +1016,36 @@ CREATE INDEX ON aiqg.home_layout (tenant_id, owner_kind, owner_key, created_at D
 | `tool_health` (5T.2) | `{scope, from, to, health_source, calls, ok_calls, uptime_pct, p95_ms, servers, servers_down, unused_tools}` | `/tools?scope=` |
 | `savings` | `{scope, from, to, total_saved_usd, levers: {exact_cache_usd, semantic_cache_usd, prompt_cache_usd, reduce_at_source_usd, routing_usd: null}, routing_note, spend_usd, report}`. `report` is the `/reports/caching` body verbatim; `total_saved_usd` is the Caching page's "All levers"; `spend_usd` is the org row's `total.cost_usd` | `/reports/caching?from=&to=` (from/to added) |
 | `adoption` | `{scope, from, to, current: {people, apps, agents}, previous: {people, apps, agents}, members, active_members, member_share_pct, basis}`; counts only | `/metrics/adoption` (new) |
-| `vendor_mix` | `{scope, from, to, requests, cost_usd, top_vendor, top_vendor_share, single_vendor, single_vendor_threshold: 0.9, vendors: [{vendor, requests, success, cost_usd, spend_share, uptime_pct, models: [{model, requests, cost_usd, spend_share}]}]}`; shares are 0-1, uptime 0-100, nil without data | `/metrics/vendor-mix` (new) |
+| `vendor_mix` | `{scope, from, to, requests, cost_usd, top_vendor, top_vendor_share, single_vendor, single_vendor_threshold: 0.9, vendors: [{vendor, requests, success, cost_usd, spend_share, uptime_pct, models: [{model, requests, cost_usd, spend_share}], live}], live}`; shares are 0-1, uptime 0-100, nil without data. `live` (Plan #23 B4) is described under "Vendor history (B4)" below; the rollup figures beside it still include simulated traffic | `/metrics/vendor-mix` (new) |
 | `compliance_posture` | `{scope, from, to, active_bundles, enforcing_bundles, bundles: [{id, name, mode, rules_enabled, rules_enforced, rules_log_only}], rules: {enabled, enforced, log_only, disabled, high_severity}, high_severity_findings, nist: {secure_resilient, privacy_enhanced, valid_reliable, safe} \| null}`. Enforced = enabled, `redact` or `block`, in an `enforce` bundle; every other enabled rule is log-only. `nist` is the `/reports/preview` scan, org scope only | `/metrics/compliance-posture` (new) |
 | `visibility` | `{scope, from, to, gateway_requests, imported_traces, imported_turns, imported_by_source: [{source, traces, turns}], known_apps, routed_apps, unrouted_apps: [..], routed_share_pct}`. Known apps are team-history `source_app` members; org scope only | `/metrics/visibility` (new), `/imports/counts` (new) |
 | `follow_ups` | With `FOLLOWUPS_ENABLED`: `{available: true, open, overdue, to_me, from_me, items}`, the viewer's five active follow-ups, overdue first. Otherwise `{available: false, reason, open: 0, overdue: 0, items: []}` | Follow-ups (`/followups`) |
 | `my_usage` | the `/me/usage` body over the window (capped at 90 days), for the caller's own `sub` | `/me/usage?from=&to=` (from/to added) |
 
 **Layouts.** `GET /api/v1/home/layout` resolves user → org default → system and returns `{source: "user" | "org_default" | "system", layout, layout_version, user, org_default, can_set_org_default}`, where `user` and `org_default` are `{layout, layout_version, updated_at, updated_by}` or `null`. `system` comes with `layout: null`: the per-role defaults are versioned in the UI. `PUT /api/v1/home/layout` takes `{"layout": [...], "layout_version": n}` (`layout_version` defaults to 1); `{"layout": null}` or `DELETE` is Reset. Entries are shape-checked (an array of at most 40 objects, each with a `widget` name of 1-64 characters and `w` from 1 to 12, 32 KiB in all); unknown widget names are kept. `PUT / DELETE /api/v1/org/home-default` take the same body and are for an org **owner** only (role `owner` on the org row), audited as `org.home_default.set` / `org.home_default.cleared` in the same transaction: if the audit row cannot be written, nothing is. Every write returns the resolved layout. Storage is migration `065_home_layout.sql` (the plan's `060` was taken).
+
+**Vendor history (Plan #23 B4, aiqg-dashboard-be#376).** Two additions, both read from raw `aiqg.event_metrics`. Simulated events (`raw.data.simulated`, AIQG-135) are excluded in SQL. The window is clipped to raw retention (90 days) and to now.
+
+- **`vendor_mix.live`** is `{from, to, excludes: ["simulated"], latency_minimum: 30, uptime_minimum: 20, day_boundary: "UTC", latency_basis: "end-to-end time of successful requests", percentile_basis: "nearest rank"}`.
+- **`vendor_mix.vendors[].live`** is `{requests, success, uptime_pct?, uptime_needed, latency: {n, minimum, needed, p50_ms?, p95_ms?}, daily: [{date, requests, success, uptime_pct?, needed}]}`.
+  - Below a minimum the value is **omitted** and `needed` is the shortfall: 30 timed successful requests for p50/p95, and 20 requests for uptime, over the window or on one day.
+  - `daily` lists every UTC day the window touches, days without traffic included.
+  - A vendor with only simulated traffic has `live.requests: 0`.
+  - Absent when the snapshot has no live reader.
+- **`GET /metrics/vendor-switches`** returns `{scope, from, to, live, live_requests, switched_requests, sources: ["fallback_hops", "fallback_from"], breaker_transitions: false, groups: [{day, first_at, last_at, kind, from: {provider, model}, to: {provider, model} | null, class, outcome, via: [{provider, model, outcome, class}], requests, requested_model?}], truncated}`.
+  - **Grouping:** one group per distinct switch (path, class, outcome) per UTC day, newest first, at most 200.
+  - **`from`** is the first attempt in `fallback_hops`. `class` and `outcome` are that attempt's (`failed`, `skipped_limit`, `skipped_byok`).
+  - **`kind`:**
+    - `vendor`: another provider served;
+    - `model`: same provider, another model (a same-provider failover is **never** a vendor switch);
+    - `retry`: same provider and model;
+    - `exhausted`: nothing served, `to: null`.
+  - **Events with only `fallback_from`** (cross-provider, router before 5.126.0) give a provider-only `from`.
+- **Fields verified in `event_metrics.raw.data` on 2026-12-08** (router 5.126.0, demo tenant failover): `fallback_hops` (array of `{provider, model, outcome, class}`), `requested_model`, `requested_vendor`, `attempt_count`, `fallback_used`, `routing_reason`.
+  - `routed_vendor` and `fallback_from` are present only on a cross-provider switch, so they were correctly absent on that same-provider one.
+  - The ingest keeps `raw` whole, so nothing is dropped.
+- **Breaker transitions are not in the feed.** tas-llm-router's `pkg/aiqg/breaker` keeps its state in Redis and emits no event. A request steered away from an ejected provider before any attempt carries no hop. The response says so with `breaker_transitions: false`, and the UI states it.
+- **Cost.** Reading `raw.data` detoasts every event: EV Motors took 27 ms for 1 day, ~1 s for 7 days and ~4.8 s for 30 days (2026-12-07). So the read runs only for these two routes, is memoised per snapshot, and is cached per (tenant, window start) for 5 minutes.
 
 ### 11.2 Other surfaces
 
