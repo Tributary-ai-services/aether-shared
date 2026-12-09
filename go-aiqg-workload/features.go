@@ -359,9 +359,9 @@ func Extract(o Observation) Features {
 	f.ToolSignature = signature(names)
 
 	for _, m := range o.Messages {
-		f.RetrievalMarkers += len(retrievalMarker.FindAllStringIndex(m.Text, -1))
+		f.RetrievalMarkers += countRetrievalMarkers(m.Text)
 	}
-	f.RetrievalMarkers += len(retrievalMarker.FindAllStringIndex(o.SystemPrompt, -1))
+	f.RetrievalMarkers += countRetrievalMarkers(o.SystemPrompt)
 
 	for k, v := range o.Local {
 		key := strings.ToLower(strings.TrimSpace(k))
