@@ -509,7 +509,7 @@ CREATE TABLE aiqg.org_target (
 | Uptime | R (`clear_reliability`) | success rate | min % |
 | Overall | composite (`clear_composite`) | composite score | min score |
 
-- **Status:** red = the unit missed its target in the current period (or is projected to, for Spend, at the current run rate); amber = within 10% of missing; green = meeting it; **no target = no colour**, the number alone. A unit inherits its parent's target only if the owner turns that on; the default is no inheritance, so a team is never red against a number nobody gave it.
+- **Status:** red = the unit missed its target in the current period (or is projected to, for Spend, at the current run rate); amber = within the org's **on-target tolerance** of missing (10% by default; Lab ▸ Rules, §8.1.2); green = meeting it; **no target = no colour**, the number alone. A unit inherits its parent's target only if the owner turns that on; the default is no inheritance, so a team is never red against a number nobody gave it.
 - A Spend target can later back a Spend Governor budget on the same unit (`SPEND_GOVERNOR_DESIGN.md` §2.1); in this plan it only reports.
 - **Quality caveat:** CLEAR Efficacy does not detect incorrect answers well (see `project_aiqg_efficacy_saturation`); a Quality status is only as good as the judged floor behind it, and Home says so on hover.
 
@@ -523,6 +523,27 @@ Status answers "is the unit meeting its target". **Drift** answers "which way is
 - **Minimum data: null, never a guess.** A metric's drift is `null` when either window has no value or fewer than `UNIT_DRIFT_MIN_SAMPLES` (default 20) samples. The sample is what the value is measured over: requests for spend, uptime and data safety; latencies for speed; scored rows (efficacy) for quality; composite-scored rows for overall. Speed and data safety are also `null` when the previous window starts before raw retention (90 days), or when p95 could not be read (the latency sample cap).
 - **Basis.** `drift` is on the unit's total, the same basis as `status`; `own_drift` is on the unit's own rows. Reported, Billed and Involving carry drift; Served does not (its numbers are workflow lifetime totals, not a window). Unlike status, `(no team)` carries drift.
 - **Weekly series** (`series=weekly`): each metric's value per week for the last 8 weeks, on the total basis, oldest first. A point is `null` with no traffic that week, or, for speed, quality, uptime and overall, with fewer samples than the drift minimum. Spend and data safety are exact counts and show on any traffic.
+- The window, threshold and minimum above are each org's **rules** (§8.1.2); the `UNIT_DRIFT_*` settings are now the defaults an org gets when it has saved none.
+
+### 8.1.2 Rules: per-org tolerance and drift settings (Lab ▸ Rules)
+
+Each org can set the four numbers status and drift are judged by, in Lab ▸ Rules (`aiqg-dashboard-be` migration `082_lab_rules.sql`, table `aiqg.lab_rules`, one row per org; no row = the defaults).
+
+| Rule | Field | Default | Allowed | What it does |
+|---|---|---|---|---|
+| On-target tolerance | `tolerance_pct` | 10 | 0–50 | The amber band. A value that meets its target but is within this much of missing it is amber. For a ceiling (spend, speed, data safety) it is a percentage of the threshold (amber over `threshold × (1 − t)`; spend is judged on its run-rate projection); for a floor on the 0–100 scale (quality, uptime, overall) it is a percentage of the headroom above the threshold (amber under `threshold + t × (100 − threshold)`). 0 = only a miss is coloured. It never turns a miss green, and it does not change the range basis's red-day count (a day counts only when it missed). |
+| Drift threshold | `threshold_pct` | `UNIT_DRIFT_THRESHOLD_PCT` (10) | 1–100 | A relative change at or under this is `steady`. **Uptime stays judged on its error rate** (`100 − uptime`) under any org's threshold. |
+| Look-back window | `window_days` | `UNIT_DRIFT_WINDOW_DAYS` (28) | 7–90 | The current and previous drift windows. |
+| Minimum samples | `min_samples` | `UNIT_DRIFT_MIN_SAMPLES` (20) | 5–1000 | Per window, before a drift (and a weekly-series point of a rate or percentile) is shown. |
+
+- **The six states move with the tolerance.** The UI's status model (UI design guide §4) puts green on target and red and amber off target, so a wider tolerance moves teams from "On target" to "Off target"; the drift rules move them between steady, improving and getting worse.
+- **Where they apply.** Every status and drift an org sees: `/metrics/units` (status, `drift`, `own_drift`, the weekly series), `/home` (needs attention, unit cards, spend forecast, the scorecard), the org map (it reads `/metrics/units`), the all-orgs Home, the Ask/"Why?" unit subject, the digest's Home data, and the tool layer's status (tools use the tolerance; they have no drift). `orgunits.Service` and `orgtools.Service` read the row on every load, so nothing caches an org's rules and a save applies from the next request.
+- **Echoed.** `/metrics/units` and `/home` carry `rules: {window_days, threshold_pct, min_samples, tolerance_pct, source: "default"|"org"}`, the rules that produced every colour and arrow in the answer. `drift_windows` still carries the drift half.
+- **API** (all home-org only, `internal/tenancy/routes.go`):
+  - `GET /api/v1/lab/rules` (Lab access: `aiqg-admin` or `aiqg-lab`) → `{rules, defaults, bounds: {<field>: {min, max}}, can_edit}`. `can_edit` = the caller is the org's owner or admin (the org row of the team history) and has Lab access.
+  - `PUT /api/v1/lab/rules` (Lab access **and** org owner/admin, else `403 org_manager_required`) with all four fields, or `{"reset": true}` to delete the org's row. Out of bounds is `400 invalid_lab_rules` with `field`. Answers as GET plus `changed`. Every change writes one `org.lab_rules.set` audit row (`resource_type` `org_setting`) with the actor and `metadata.from` / `metadata.to`, each the four values and their `source`; an unchanged save writes nothing.
+  - `POST /api/v1/lab/rules/preview` (Lab access; body as PUT; `period`/`from`/`to`/`judge` as `/metrics/units`, default `7d`, range-judged) → a dry run on the org map's read (`view=reported`): `{current, proposed, view, from, to, units_compared, units_changed, cells_changed, states: {current, proposed}, changed: [{unit_id, name, kind, metrics: [{metric, from, to}]}]}`, where each state is `{state, label, status, drift, rank}` and `state` is one of `on`, `on_improving`, `on_slipping`, `off`, `off_improving`, `off_worse`, `no_target`, `no_target_improving`, `no_target_worse` (the UI's `statusView`). It writes nothing.
+- **Not these rules:** the alert evaluator's `drift_composite` / `drift_cost` subscriptions and `/metrics/drift` (a tenant-wide 7-day comparison with a per-subscription threshold, a different signal), the vendor strip's minimum of 20 requests for an uptime figure (`MinVendorUptime`), and Simulate's generated demo targets (built around the default band).
 
 ### 8.2 Needs your attention
 
@@ -872,6 +893,7 @@ CREATE TABLE aiqg.mcp_connection (
 **Drift on `/metrics/units` and Home (Plan #23 B1, §8.1.1).** Additive fields only; nothing was removed or renamed.
 - `GET /metrics/units` unit rows gain `drift` and `own_drift`, each `{<metric>: Drift | null}` for all six metrics, beside `status`. `Drift` is `{direction: "better"|"worse"|"steady", pct: number|null, window_days, current, previous}`. A metric's `null` means too little data; the whole field is absent on the Served view or when the drift read failed (logged, and the rest of the answer stands).
 - The body gains `drift_windows: {current_from, previous_from, to, window_days, threshold_pct, min_samples}`.
+- Lab ▸ Rules (§8.1.2): `/metrics/units` and `/home` gain `rules: {window_days, threshold_pct, min_samples, tolerance_pct, source}`; `drift_windows` reports the org's window, threshold and minimum.
 - `series=weekly` adds `series: {<metric>: [8 × number|null]}` to each row and `series_weeks: [{from, to}]` (8, oldest first) to the body. Any other `series` value is `400 invalid_series`. The same parameter works on `/home`.
 - `GET /home`: each `needs_attention` unit item gains `drift`, the unit's drift for the item's metric (absent when null and on tool items); each `units` card is the units row, so it carries `drift`, `own_drift` and, with `series=weekly`, `series`.
 - Cost: drift reads the actor rollup and the raw latency and findings rows over the last `max(2 × window, 8 weeks)` once per request, alongside the page's own read and only when that read does not already cover it. It never widens the page's own read, so a page's p95 cannot be pushed over the latency sample cap by drift. Every window is then computed in memory from that one read; there is no per-unit query.
