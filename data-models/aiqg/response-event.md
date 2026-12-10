@@ -193,6 +193,20 @@ Labels are their own namespace: a label named like a built-in field (`source_app
 
 Header syntax (tas-llm-router `internal/middleware/aiqg_labels.go`): `TAS-Labels: target_locale=fr-CA; content_type=course_text`. Pairs are separated by `;` or `,`, the header may be repeated, and values are percent-decoded once. Labels are metadata and are not scanned; they are stripped before the vendor.
 
+#### Simulated traffic (`simulated` column, migration 015)
+
+`aiqg.event_metrics.simulated` (`BOOLEAN NOT NULL DEFAULT false`) marks an event that Simulate volume (aiqg-dashboard-be `internal/simulate`) wrote straight into the hypertable rather than one the gateway emitted. **Definition:** `simulated = (raw->'data'->>'simulated' = 'true')`, the stamp the simulator puts on every event it writes. It is the exact predicate every dashboard reader applied to `raw` before the column existed, so switching a reader to the column moves no figure.
+
+| Writer | What it writes |
+|---|---|
+| tas-spark-jobs ≥ 0.7.0 (gateway traffic) | `COALESCE(raw->'data'->>'simulated','') = 'true'` on the raw it stores. The gateway never stamps the field, so this is `false` today. |
+| Simulate volume | the envelope's own `data.simulated` (always `true`) |
+| `backfill/015_simulated_backfill.sql` | the same expression, on rows written before the column |
+
+Not folded in: **synthetic** traffic (our own probes, `data.synthetic` plus the go-aiqg-resilience source-app denylist) is a separate exclusion with its own predicate, and the EV Motors demo scheduler (`source_app = 'demo-scheduler'`) is real gateway traffic, `simulated = false`, on purpose. No reader may use the column before the backfill has recorded `event_metrics_simulated_column` in `aiqg.backfill_status`; the dashboard logs an error at boot when it is missing. Rollout order: the backfill script's header.
+
+Why a column: the readers that drop simulated traffic (routing gates, B4 vendor feed, D1 workload classes, findings suggestions, Traffic Explorer filter, Simulate's span and delete) detoasted `raw` on every row only to discard ~97% of EV Motors' rows. With the column as a scan qual the simulated rows are never detoasted: on a copy of production (2026-12-10) the 16-day verbosity refresh went from 1.9 s to 0.10 s and the B4 vendor read for 7 dense days from 3.2 s to 42 ms. Readers that *split* the tiers instead of dropping one (Lab ▸ Model selection's cells, by workflow and by locale) still read `raw` for other fields on every row and did not get faster.
+
 #### Payload Retention
 
 | Field | Type | Required | Default | Description |

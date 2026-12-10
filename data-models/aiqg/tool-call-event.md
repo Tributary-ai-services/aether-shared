@@ -94,6 +94,7 @@ Field names are snake_case on the wire and in the table.
 | `event_id` | CloudEvent id of the winning sighting (the proxy's, once merged). Part of the PK. |
 | `gateway_event_id` | CloudEvent id of the gateway's sighting, when there is one. Lets a re-delivered gateway event be recognised after a merge. |
 | `ingested_at` | Write time. |
+| `simulated` | `BOOLEAN NOT NULL DEFAULT false` (migration 015). True when the call was made under one of the tenant's Simulate-volume tokens (`aiqg.simulation_token` in the Postgres `aiqg` database), the definition the weekly tool series (Plan #23 B3) applied before the column. Written `true` by the simulator, defaulted `false` for proxy and gateway sightings, filled on older rows by `backfill/015_simulated_backfill.sql`. Read only after that script's marker exists. |
 
 CHECK constraints enforce the `observed_by` and `outcome` sets and that `findings` is an object. Raw rows are kept **90 days** (G-4).
 
@@ -266,3 +267,4 @@ Every row carries `tenant_id`, and the merge never crosses tenants. `findings` h
 |---|---|---|
 | 1.0.0 | 2026-11-21 | Initial: event contract, `tool_call_events` / `tool_call_1h` / `tool_catalogue` (migration 009), write-time proxy+gateway merge (Plan #22 T.6/T.7) |
 | 1.1.0 | 2026-11-21 | `tool_catalogue` writer (tas-spark-jobs 0.5.0): proxy `com.tas.aiqg.tool_catalogue.v1` and gateway `tools_offered`, UTC-hour snapshots, `ON CONFLICT DO NOTHING` (§2.4). Merge outcome: the proxy's always wins; a gateway `no_result` no longer overrides a proxy `ok` (§5). `no_result_basis` documented, not stored |
+| 1.2.0 | 2026-12-10 | `simulated` column (migration 015): replaces the per-read simulation-token lookup in the weekly tool series |
