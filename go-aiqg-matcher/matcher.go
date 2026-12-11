@@ -45,6 +45,10 @@ type Matcher struct {
 	Vendor              []string     `json:"vendor,omitempty"`
 	URLPath             string       `json:"url_path,omitempty"`
 	CustomerHeaderMatch *HeaderMatch `json:"customer_header_match,omitempty"`
+	// Labels constrains the caller's TAS-Labels: each key lists the values it
+	// accepts (OR within a key, AND across keys). See labels.go for the
+	// semantics, including the locale keys' shared meaning.
+	Labels map[string][]string `json:"labels,omitempty"`
 }
 
 // HeaderMatch matches one named header's value by RE2 regex. Header name
@@ -67,6 +71,9 @@ type Attrs struct {
 	Vendor       string
 	Path         string
 	Headers      map[string]string
+	// Labels are the request's parsed TAS-Labels pairs. nil means the caller
+	// sent none, or the call site cannot supply them (Capability.Labels).
+	Labels map[string]string
 }
 
 // Parse decodes a stored matcher. Decoding is STRICT: an unknown field is an
@@ -87,7 +94,7 @@ func Parse(raw json.RawMessage) (Matcher, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&m); err != nil {
-		return m, fmt.Errorf("matcher: %w (valid fields: model, workflow_type, source_app, vendor, url_path, customer_header_match)", err)
+		return m, fmt.Errorf("matcher: %w (valid fields: model, workflow_type, source_app, vendor, url_path, customer_header_match, labels)", err)
 	}
 	return m, nil
 }
@@ -110,7 +117,7 @@ func (m Matcher) Validate() error {
 			return fmt.Errorf("matcher.customer_header_match.regex_value failed to compile: %w", err)
 		}
 	}
-	return nil
+	return validateLabels(m.Labels)
 }
 
 // IsEmpty reports whether the matcher constrains nothing, i.e. matches all
@@ -118,7 +125,8 @@ func (m Matcher) Validate() error {
 func (m Matcher) IsEmpty() bool {
 	return len(m.Model) == 0 && len(m.WorkflowType) == 0 && len(m.SourceApp) == 0 &&
 		len(m.Vendor) == 0 && m.URLPath == "" &&
-		(m.CustomerHeaderMatch == nil || m.CustomerHeaderMatch.HeaderName == "")
+		(m.CustomerHeaderMatch == nil || m.CustomerHeaderMatch.HeaderName == "") &&
+		len(m.Labels) == 0
 }
 
 // Fields returns the constrained field names, in a stable order. For UI
@@ -143,6 +151,9 @@ func (m Matcher) Fields() []string {
 	if m.CustomerHeaderMatch != nil && m.CustomerHeaderMatch.HeaderName != "" {
 		f = append(f, "customer_header_match")
 	}
+	if len(m.Labels) > 0 {
+		f = append(f, "labels")
+	}
 	return f
 }
 
@@ -157,6 +168,7 @@ type Compiled struct {
 	path      *regexp.Regexp
 	headerRe  *regexp.Regexp
 	headerKey string
+	labels    compiledLabels
 	broken    bool
 }
 
@@ -182,6 +194,13 @@ func (m Matcher) Compile() Compiled {
 		c.headerRe = re
 		c.headerKey = m.CustomerHeaderMatch.HeaderName
 	}
+	if len(m.Labels) > 0 {
+		if validateLabels(m.Labels) != nil {
+			c.broken = true
+			return c
+		}
+		c.labels = compileLabels(m.Labels)
+	}
 	return c
 }
 
@@ -206,6 +225,9 @@ func (c Compiled) Matches(a Attrs) bool {
 		return false
 	}
 	if c.headerRe != nil && !c.headerRe.MatchString(headerLookup(a.Headers, c.headerKey)) {
+		return false
+	}
+	if !c.labels.matches(a.Labels) {
 		return false
 	}
 	return true
@@ -271,6 +293,7 @@ type Capability struct {
 	Vendor       bool
 	Path         bool
 	Headers      bool
+	Labels       bool
 }
 
 // GatewayResolve is what tas-llm-router can currently supply to the policy
@@ -285,11 +308,31 @@ var GatewayResolve = Capability{
 	Path:         true,
 	Vendor:       false, // never populated by the gateway
 	Headers:      false, // gateway does not forward customer headers
+	Labels:       false, // the policy resolver receives no TAS-Labels, so a route rule cannot select on them
+}
+
+// GatewayCohort is what tas-llm-router supplies to experiment COHORT matching,
+// which happens in the gateway itself at routing time (pkg/aiqg/experiments),
+// not in the dashboard's policy resolver. It differs from GatewayResolve in one
+// field: the gateway has the request's parsed TAS-Labels in hand when it
+// matches a cohort, so a cohort can select on labels (a locale group, say)
+// while a route rule cannot.
+//
+// Update this — and only this — when the gateway's cohort matcher starts
+// receiving more.
+var GatewayCohort = Capability{
+	Model:        true,
+	WorkflowType: true,
+	SourceApp:    true,
+	Path:         true,
+	Labels:       true,
+	Vendor:       false, // never populated by the gateway
+	Headers:      false, // the cohort matcher receives parsed labels, not raw headers
 }
 
 // Full supplies everything; for tests and for call sites that build Attrs
 // themselves from a complete request.
-var Full = Capability{Model: true, WorkflowType: true, SourceApp: true, Vendor: true, Path: true, Headers: true}
+var Full = Capability{Model: true, WorkflowType: true, SourceApp: true, Vendor: true, Path: true, Headers: true, Labels: true}
 
 // Unsupported returns the constrained fields this capability cannot supply, in
 // stable order. Empty means the matcher is evaluable end to end.
@@ -312,6 +355,9 @@ func (m Matcher) Unsupported(c Capability) []string {
 	}
 	if m.CustomerHeaderMatch != nil && m.CustomerHeaderMatch.HeaderName != "" && !c.Headers {
 		bad = append(bad, "customer_header_match")
+	}
+	if len(m.Labels) > 0 && !c.Labels {
+		bad = append(bad, "labels")
 	}
 	return bad
 }
