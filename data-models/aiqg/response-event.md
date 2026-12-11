@@ -207,6 +207,31 @@ Not folded in: **synthetic** traffic (our own probes, `data.synthetic` plus the 
 
 Why a column: the readers that drop simulated traffic (routing gates, B4 vendor feed, D1 workload classes, findings suggestions, Traffic Explorer filter, Simulate's span and delete) detoasted `raw` on every row only to discard ~97% of EV Motors' rows. With the column as a scan qual the simulated rows are never detoasted: on a copy of production (2026-12-10) the 16-day verbosity refresh went from 1.9 s to 0.10 s and the B4 vendor read for 7 dense days from 3.2 s to 42 ms. Readers that *split* the tiers instead of dropping one (Lab ▸ Model selection's cells, by workflow and by locale) still read `raw` for other fields on every row and did not get faster.
 
+#### Model selection fields (`synthetic`, `tools_declared`, `schema_requested`, `locale`, `locale_tier`, `pack`; migration 016)
+
+The `raw.data` fields that Lab ▸ Model selection's live cells (BE-2) and Phase C locale column read on every row are stored as columns on `aiqg.event_metrics`. The definitions below use `d = raw->'data'`. Each one is the expression the dashboard evaluated at read time, so a reader that switches to the column changes no figure.
+
+| Column | Definition |
+|---|---|
+| `synthetic` BOOLEAN NOT NULL DEFAULT false | `COALESCE(d->>'synthetic','') = 'true'`. This is our own probes' stamp. It is not the source-app denylist, which readers keep applying to `source_app`. |
+| `tools_declared` BOOLEAN NOT NULL DEFAULT false | `COALESCE(d->>'tools_declared','') = 'true'` |
+| `schema_requested` BOOLEAN NOT NULL DEFAULT false | `COALESCE(d->>'schema_requested','') = 'true'` |
+| `locale` TEXT | `NULLIF(BTRIM(COALESCE(NULLIF(d->>'target_locale',''), NULLIF(d->'labels'->>'target_locale',''), d->'labels'->>'locale')),'')`. The value is kept as sent: it is not lower-cased and `_` is not rewritten. |
+| `locale_tier` TEXT | `d->>'locale_tier'`, verbatim. Readers trust it only when `simulated` is true. |
+| `pack` TEXT | `d->>'pack'`, verbatim (with its `@version`). Readers trust it only when `simulated` is true. |
+
+The readers spelled the three flags `COALESCE((d->>'x')::boolean, false)`. That agrees with the `= 'true'` form on every value the gateway and the simulator write, and the backfill checks both spellings on every row.
+
+**Writers.**
+
+- tas-spark-jobs ≥ 0.8.0 computes the columns from the `raw` it stores.
+- Simulate volume computes them from its own `raw` in the same INSERT.
+- `backfill/016_raw_flag_backfill.sql` fills the rows written before the column existed.
+
+**Readers.** The dashboard reads the columns only after the backfill has recorded `event_metrics_raw_flag_columns` in `aiqg.backfill_status`. It checks for the marker at read time and reads `raw` until the marker exists.
+
+**Why.** `raw` is pglz-compressed inline, and touching it costs about 40 µs per row. On EV Motors (137k events in 7 days, production, 2026-12-11) that detoast was the whole of the roughly 5.8 s each read took. On a copy of production, the 30-day cells read went from about 4 s to about 0.5 s when it used the columns.
+
 #### Payload Retention
 
 | Field | Type | Required | Default | Description |
