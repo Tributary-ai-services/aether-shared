@@ -34,6 +34,7 @@ kubectl create configmap timescaledb-migrations \
   --from-file="$MIGRATIONS_DIR/012_event_metrics_tags_idx.sql" \
   --from-file="$MIGRATIONS_DIR/013_event_metrics_clear_1h.sql" \
   --from-file="$MIGRATIONS_DIR/014_event_metrics_channel_1h.sql" \
+  --from-file="$MIGRATIONS_DIR/015_event_simulated_column.sql" \
   --dry-run=client -o yaml | kubectl apply -f -
 
 # 4. Delete previous migration job if it exists (jobs are immutable)
@@ -54,6 +55,7 @@ echo "first apply of 010/011/013, run them by hand, in order, per their headers:
 echo "  $MIGRATIONS_DIR/backfill/010_actor_counts_backfill.sql"
 echo "  $MIGRATIONS_DIR/backfill/011_cache_columns_backfill.sql   (after tas-spark-jobs 0.6.0 and aiqg-dashboard-be 0.50.0 are deployed)"
 echo "  $MIGRATIONS_DIR/backfill/013_clear_1h_backfill.sql"
+echo "  $MIGRATIONS_DIR/backfill/015_simulated_backfill.sql      (after tas-spark-jobs 0.7.0 and aiqg-dashboard-be 0.72.0 are deployed; needs -v sim_tokens, see its header)"
 echo ""
 echo "Verify with:"
 echo "  kubectl exec -n $NAMESPACE statefulset/timescaledb-shared -- psql -U tas_events_rw -d tas_events -c '\\d+ events'"

@@ -18,6 +18,11 @@
 # cannot silently change what runs. Never a floating tag (CLAUDE.md,
 # Versioning & Release Policy).
 #
+# 0.7.0 (tas-spark-jobs#16): writes event_metrics.simulated as
+# COALESCE(raw->'data'->>'simulated','') = 'true' (tas-spark-jobs migration
+# 005 / aether-shared 015). Apply 015 before this image: its INSERT names the
+# column. Deployed 2026-12-11.
+#
 # 0.6.0 (AIQG-116): writes the response-cache columns (cache_state,
 # cache_saved_*, ...; tas-spark-jobs migration 004 / aether-shared 011). Apply
 # 011 before this image: its INSERT names those columns.
@@ -91,7 +96,7 @@ spec:
   mode: cluster
   pythonVersion: "3"
   sparkVersion: 3.5.0
-  image: registry-api.tas.scharber.com/tas-spark-jobs:0.6.0@sha256:7403e019f90072cbc8e769cff2d8c74d01760df0ba6eac06e2301e4fb8790268
+  image: registry-api.tas.scharber.com/tas-spark-jobs:0.7.0@sha256:94979fb701fc0c417f7d2df714d51058de87d642188ee8261c7e1687176acb76
   imagePullPolicy: Always
   mainApplicationFile: local:///opt/spark/jobs/aiqg_aggregator/main.py
   deps:
