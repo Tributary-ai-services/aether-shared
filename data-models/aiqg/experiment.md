@@ -19,6 +19,7 @@ aiqg.experiment
   description   TEXT
   status        TEXT            -- draft|dry_run|running|paused|completed|archived (CHECK)
   cohort        JSONB           -- eligibility matcher (below)
+  cohort_origin JSONB           -- where the cohort came from, when resolved from a Lab segment (migration 083; below)
   assignment    JSONB           -- sticky-key config (below)
   guardrails    JSONB           -- max_traffic_pct + stop_on + min_samples (below)
   starts_at     TIMESTAMPTZ     -- optional schedule window
@@ -42,10 +43,27 @@ aiqg.experiment_transition          -- audit trail of every lifecycle move
 
 ```jsonc
 // cohort — empty fields match anything; set fields AND across, OR within a list
-{ "url_path": "/v1/chat",            // substring match
+{ "url_path": "^/v1/chat",           // RE2 (go-aiqg-matcher; stored substrings migrated with QuoteMeta)
   "source_app": ["checkout"],         // TAS-Source-App / token source_app
   "model": ["gpt-4o"],                // REQUESTED model (pre-override)
-  "workflow_type": ["rag"] }          // classified workflow
+  "workflow_type": ["rag"],           // classified workflow
+  "labels": { "locale": ["fr-CA", "es-US", "en-CA"] } }
+                                      // caller's TAS-Labels: OR within a key, AND across keys; a request
+                                      // without the key never matches. locale / target_locale = the
+                                      // request's one locale (target_locale first, '_' read as '-').
+// Cohorts are validated on create/patch against matcher.GatewayCohort (400 invalid_cohort);
+// vendor and customer_header_match are never supplied by the gateway, so they are refused.
+// The gateway decodes a cohort strictly: an unknown field makes the experiment claim NOTHING.
+
+// cohort_origin — set by the server when the create asked for a Lab locale group
+// (request: "cohort_origin": {"kind":"locale_group","tier":"high","pack":"ev-localization"}).
+// The group's member locales are resolved from the tier table and stored EXPLICITLY in
+// cohort.labels.locale, so a later tier-table edit never moves a running experiment.
+{ "kind": "locale_group", "tier": "high", "pack": "ev-localization",
+  "label": "Translates well on any model", "locales": ["en-CA", "es-US", "fr-CA"],
+  "resolved_from": "simulate.LocaleTier", "resolved_at": "2026-12-11T21:00:00Z" }
+// A cohort patch that changes the locales clears cohort_origin. A body tenant_id naming
+// another tenant is 403 cross_tenant.
 
 // assignment — sticky bucketing
 { "key_source": "conversation",       // conversation|user|flow|principal|ip|request
