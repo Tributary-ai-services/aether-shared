@@ -745,6 +745,19 @@ could produce a defensible verdict against real data on 2026-08-22.
 | `pin_without_fallback` | An enabled route rule sets `provider_override` with no fallback chain | Route rules only | Configuration-only; fires whenever the shape exists |
 | `cheaper_model_available` | Two or more model/workflow pairs clear the verbosity sample floor and one is cheaper | `aiqg.model_verbosity` | **Abstains** — 0 of 2 pairs clear the floor of 100 |
 
+**`cheaper_model_available` rebuilt with a dollar value (Plan #23 B5, aiqg-dashboard-be#390).** It now reads the Lab's live evidence (`ModelSelectionStore.Cells`/`Judged`, so simulated and synthetic traffic never count) and the gateway price list. Within one workflow it compares the model with the most live requests against every other model that served the same work in the last 7 days, and fires only when both have ≥ 100 measured answers, ≥ 200 scored answers and ≥ 200 **judged** answers (the Lab's live minimums) and a price on the list (unpriced is never $0); the candidate must be cheaper per request, judged quality within 0.05 (the experiment verdict's non-inferiority margin), and finished-cleanly not significantly worse (the Lab's two-proportion test). Efficacy alone is not enough: on 2026-12-10 it rated a free 0.5B model as no worse than gpt-4.1-mini on EV Motors' agentic work while the judge scored it 3/100. On that date it abstains for every tenant (most judged answers for any model and workflow: 104).
+
+The value, stored in `evidence.value`:
+
+```
+usd_per_week  = requests_per_week × (incumbent − candidate) cost per request
+usd_per_month = usd_per_week × 52 / 12
+cost per request = incumbent's mean input tokens × model's input price
+                 + model's OWN mean output tokens × model's output price
+```
+
+`evidence.value.basis` holds every input (requests in window and per week, each side's samples, token means, prices and cost per request, the delta), the window, the minimums, the exclusions and the price-list version. Every suggestion in the API now carries `value`: `{status: "estimated", usd_per_month, usd_per_week, summary, basis}` read verbatim from evidence, or `{status: "none", reason}`. A figure without its basis is never served, and nothing is computed on read.
+
 Three design points that came out of building it:
 
 **Abstention is a reported outcome, not silence.** Every condition returns
