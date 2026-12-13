@@ -300,23 +300,28 @@ type Capability struct {
 // resolver. Model and WorkflowType are true because they arrive on the
 // routing-time re-resolve, even though they are absent at receipt.
 //
+// Labels is true from router 5.133.0, which sends the request's parsed
+// TAS-Labels on both resolves together with labels_supplied=true. An older
+// router sends neither, and the resolver then skips every labels-constrained
+// rule (aiqg-dashboard-be internal/handlers/internal_policy.go): a rule whose
+// constraint the caller cannot be checked against is never treated as a match.
+//
 // Update this — and only this — when the gateway starts sending more.
 var GatewayResolve = Capability{
 	Model:        true,
 	WorkflowType: true,
 	SourceApp:    true,
 	Path:         true,
+	Labels:       true,
 	Vendor:       false, // never populated by the gateway
 	Headers:      false, // gateway does not forward customer headers
-	Labels:       false, // the policy resolver receives no TAS-Labels, so a route rule cannot select on them
 }
 
 // GatewayCohort is what tas-llm-router supplies to experiment COHORT matching,
 // which happens in the gateway itself at routing time (pkg/aiqg/experiments),
-// not in the dashboard's policy resolver. It differs from GatewayResolve in one
-// field: the gateway has the request's parsed TAS-Labels in hand when it
-// matches a cohort, so a cohort can select on labels (a locale group, say)
-// while a route rule cannot.
+// not in the dashboard's policy resolver. Since router 5.133.0 it supplies
+// the same attributes as GatewayResolve; the two stay separate values because
+// they are separate call sites that have diverged before.
 //
 // Update this — and only this — when the gateway's cohort matcher starts
 // receiving more.

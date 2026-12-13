@@ -177,11 +177,11 @@ Heading note, always shown: "Groups come from the pack's metadata, not from your
 
 A locale group gains a live column only when live events carry a locale label (§6.2, BE-6). **As built (phase C, aiqg-ui#311):** the Locales tab draws a "Live · your labelled requests" column when the response's `live_locale_labels` is true: cost per 1,000 (with `vs_incumbent`), finished cleanly and median speed, each with its own Live chip and "Needs N more" below its minimum, and no judged figure (judge rows are keyed by workflow, not locale). The Simulated column sits beside it and the two are never compared. Without labels the page says how to get the column: send `TAS-Labels: locale=<tag>` (`target_locale=<tag>` works too). The heading note above changes with it: with live labels it says the Live column is measured on your labelled requests and the Simulated column is the pack's estimate. Labelled locales the tier table does not know are listed as "in no group".
 
-**Locale actions (phase C2, 2026-12-11; §9.4, D4).** A locale group offers the same evidence-led actions as a workflow row, in the same order, with one exception:
+**Locale actions (phase C2, 2026-12-11; §9.4, D4; rule drafts 2026-12-13).** A locale group offers the same evidence-led actions as a workflow row, in the same order:
 - **Shadow first, then experiment.** Both are enabled only when the group has **live labelled requests in the window**. The server's `cohort_expressible` says so, and the page also checks that the group itself has live evidence. A group with only simulated estimates keeps both disabled: "Simulated estimates cannot start one". The pack's estimates never justify an action.
 - **The shadow dialog** names the locales the comparison selects (`segment.cohort_locales`) and the labelled request count. It says the list is fixed at create time. It creates the experiment with `cohort_origin` (below) and moves it to `dry_run` only.
 - **Start an experiment** opens the wizard prefilled with the locale group, shown read-only in the Cohort step.
-- **The route-rule draft is disabled** with `segment.rule_reason`. A route rule cannot select a locale: the gateway resolves rules without the request's TAS-Labels (§9.4). A locale row never leads with a rule, even with live evidence above the minimum.
+- **Draft a route rule** follows the workflow rule: offered only on a candidate with live evidence above its minimum, and then it leads. The draft sends `matcher_origin: {kind: "locale_group", tier, pack}` with an empty matcher, so the server resolves and records the group's locales (§9.4, `route-rule.md` "Labels rules"). The Govern editor names the locales and the group, and says they are fixed when the draft is saved. The saved rule shows its labels match and its provenance in the rule list and in the edit form. (Until 2026-12-13 this action was disabled with `segment.rule_reason`, because the resolver never received labels; the server no longer sends that reason for a locale group.)
 
 ### 4.9 Footer note
 
@@ -443,7 +443,7 @@ A simulated block (only for a tenant with simulated events in the window, or a l
   - `unmapped_locales`, a list of `{locale, requests}` for labelled live locales the tier table does not know (absent when there are none);
   - `cohort_expressible`: true when the group has live labelled requests in the window, otherwise false with a `cohort_reason` (as built 2026-12-11, D4; before that it was always false);
   - `cohort_locales`: the locales a cohort for this group selects, which is every locale the tier table places in the tier;
-  - `rule_reason`: why no route rule can select a locale;
+  - `rule_reason`: no longer sent for a locale group since 2026-12-13 (route rules can select one); the field remains for any segment no rule can select;
   - a `shadow` block per candidate from shadow comparisons on this group (above), and `tier_notes.shadow`.
 
   `segment.requests` counts the labelled live requests in this group, and `simulated_requests` counts this pack's simulated requests in it. `segments` lists `high`, `mid` and `low` with the same two counts.
@@ -556,7 +556,7 @@ SELECT 'quality', model, workflow, samples, updated_at FROM aiqg.model_quality
 Experiment cohorts and route rules share `go-aiqg-matcher`: `model`, `workflow_type`, `source_app`, `vendor`, `url_path`, one `customer_header_match`, and, since 2026-12-11, `labels`. Route rules reject `workflow_type` in MVP (`route-rule.md` line 85). So:
 - A **workflow** segment can be a cohort for an experiment. For a rule, it needs the Phase 2 `workflow_type` matcher.
 - A **workload class** cannot be selected by a cohort or a rule until the inline classifier exists (D3, §10a.5). Measuring one (BE-8, D1) needs no inline step.
-- A **locale group** can be selected by an experiment **cohort** (built 2026-12-11, D4), and not by a route rule.
+- A **locale group** can be selected by an experiment **cohort** (built 2026-12-11, D4) and, since 2026-12-13, by a **route rule** (below).
 
 **As built (D4):**
 - **The matcher** (aether-shared#178, `go-aiqg-matcher/labels.go`) has `{"labels": {"<key>": ["v1", "v2"]}}`.
@@ -564,7 +564,7 @@ Experiment cohorts and route rules share `go-aiqg-matcher`: `model`, `workflow_t
   - Values are compared trimmed and case-insensitively.
   - `locale` and `target_locale` both mean the request's one effective locale: `target_locale` first, else `locale`, with `_` read as `-`. That is the precedence BE-6 uses to place a live request in a group.
   - A malformed labels matcher fails closed.
-- **Capabilities.** `matcher.GatewayCohort` declares `Labels: true`: the gateway has the parsed labels when it matches a cohort. `matcher.GatewayResolve` keeps `Labels: false`, because the dashboard's policy resolver never receives the request's labels.
+- **Capabilities.** `matcher.GatewayCohort` declares `Labels: true`: the gateway has the parsed labels when it matches a cohort. `matcher.GatewayResolve` declared `Labels: false` until 2026-12-13, because the dashboard's policy resolver never received the request's labels; it is `true` from router 5.133.0 (below).
 - **The gateway** (tas-llm-router#308, 5.129.0) passes the TAS-Labels that `ParseHeaders` validated into `experiments.ReqAttrs.Labels`. A malformed header is a 400 before routing, so it never reaches a cohort. The gateway also decodes every cohort strictly (`Experiment.UnmarshalJSON`): a cohort with a field it does not know claims **no** request. Default decoding would have read `{"labels": …}` as `{}` (match-all) on an older gateway. **Deploy order is therefore gateway, then dashboard.**
 - **dashboard-be** (aiqg-dashboard-be#398) validates every cohort on create and patch with `ValidateFor(GatewayCohort)`: `400 invalid_cohort`.
   - It accepts `cohort_origin: {kind: "locale_group", tier, pack?}`.
@@ -579,7 +579,12 @@ Experiment cohorts and route rules share `go-aiqg-matcher`: `model`, `workflow_t
 - An explicit list cannot move. A later tier-table edit changes what a **new** experiment selects, never a running one.
 - `cohort_origin` keeps the experiment reporting under the group it was created for, and says which table and when.
 
-**Route rules stay unable to select a locale.** Making them able would need the gateway to send labels to the policy resolver and a cache key that includes them. That is not "the same shared matcher and trivially safe", so it was not built. The page disables the rule draft on locale groups with `segment.rule_reason`.
+**Route rules select locale groups (built 2026-12-13).** This was held back on 2026-12-11 because it needed the gateway to send labels to the policy resolver and, it was believed, a resolver cache key that includes them. As built:
+- **The gateway** (tas-llm-router 5.133.0) sends the request's parsed TAS-Labels on both resolves, with `labels_supplied: true`.
+- **The resolver** (aiqg-dashboard-be) passes them to the same `go-aiqg-matcher` evaluator the cohort uses, so the semantics are identical: OR within a key, AND across keys, `target_locale` before `locale`, case- and `_`-insensitive. A caller that does not declare `labels_supplied` (an older router) has every labels rule skipped, never evaluated.
+- **The cache key** turned out not to exist: neither the router nor the resolver caches a resolution (`route-rule.md` §9.1 records what an L1 cache would have to key on, if one is ever built).
+- **Precedence** is priority first; at equal priority a labels rule wins; then name (`route-rule.md` "Labels rules").
+- **The draft** records `matcher_origin` (migration 084), the route-rule twin of `cohort_origin`, with the same explicit-members reasoning as above. It needs Lab access and is created switched off.
 
 ### 9.5 Simulation's model tiers are a hardcoded Claude list, and its regional models are outside the catalogue
 
