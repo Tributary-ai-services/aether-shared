@@ -18,6 +18,12 @@
 # cannot silently change what runs. Never a floating tag (CLAUDE.md,
 # Versioning & Release Policy).
 #
+# 0.8.0 (tas-spark-jobs#17): writes the aether-shared 016 raw-flag columns
+# (synthetic, tools_declared, schema_requested, locale, locale_tier, pack)
+# from raw (tas-spark-jobs migration 006 / aether-shared 016). Apply 016
+# before this image: its INSERT names the columns. 016 applied and this
+# deployed 2026-12-13.
+#
 # 0.7.0 (tas-spark-jobs#16): writes event_metrics.simulated as
 # COALESCE(raw->'data'->>'simulated','') = 'true' (tas-spark-jobs migration
 # 005 / aether-shared 015). Apply 015 before this image: its INSERT names the
@@ -96,7 +102,7 @@ spec:
   mode: cluster
   pythonVersion: "3"
   sparkVersion: 3.5.0
-  image: registry-api.tas.scharber.com/tas-spark-jobs:0.7.0@sha256:94979fb701fc0c417f7d2df714d51058de87d642188ee8261c7e1687176acb76
+  image: registry-api.tas.scharber.com/tas-spark-jobs:0.8.0@sha256:8262826c66892f070224f0e3dacabdefa140fba098d3369186a9118841052b05
   imagePullPolicy: Always
   mainApplicationFile: local:///opt/spark/jobs/aiqg_aggregator/main.py
   deps:
