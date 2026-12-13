@@ -68,6 +68,23 @@ falls through to the strategy. Failing outright would turn a provider blip into
 a tenant outage for every rule that has not adopted a feature that shipped
 minutes earlier. The escape is recorded on the decision either way.
 
+**A tier's model travels with its provider (AIQG-149, 2026-12-13).** Entering
+the chain sends the tier's `model`, not the caller's. Every other path that
+moves a request to a different provider *without* a model of its own — the
+breaker's reselection, a constraint replacing a denied vendor, affinity, and
+the caller's `fallback_config` — moves it only to a provider that serves the
+request's model, and otherwise does not move it. Before this, the escape sent
+the caller's model to the tier's provider, which 404'd while the routing reason
+claimed the request had moved. A failure on the tier entered this way resumes
+the chain at the *next* tier.
+
+**A customer's per-request key stays with the provider it was sent for.** When
+routing moves a request off the provider it was aimed at (an unusable pin, a
+denied vendor, an open breaker, affinity), a `TAS-Upstream-Authorization` key
+is bound to that original provider, and the provider actually called gets its
+own key decision (stored key → shared key if allowed → 402 for BYOK-only),
+exactly as a fallback provider does (tas-llm-router#291).
+
 **What would change it.** Chains becoming the norm. Once most rules carry one,
 this branch should narrow to an error. **Review when: >80% of rules with a
 provider_override also have a chain.**
