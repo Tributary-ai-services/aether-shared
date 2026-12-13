@@ -84,6 +84,9 @@ Stored as a single `matchers` map property on the node for atomic updates and si
 | `customer_header_match` | `{header_name: string, regex_value: string}` | MVP | Single header match, regex on the value. Example: `{header_name: "X-Environment", regex_value: "^production$"}`. Header names matched case-insensitively. |
 | `workflow_type` | enum[] | **Phase 2** | Reserved field. One or more of `single_turn_qa`, `rag`, `agentic`, `summarization`, `code_generation`, `classification_extraction`. MVP API rejects creation if set. |
 | `time_window` | `{tz: string, days_of_week: int[], start_hour: int, end_hour: int}` | **Phase 2** | Reserved field. Time-of-day / day-of-week gating. MVP API rejects creation if set. |
+| `labels` | `{<key>: string[]}` | **Built 2026-12-13** | The caller's `TAS-Labels`. OR within a key, AND across keys; a request without a listed key never matches. `locale` and `target_locale` both mean the request's one effective locale (`target_locale` first), compared case-insensitively with `_` read as `-`. Same evaluator as experiment cohorts (`go-aiqg-matcher/labels.go`). See §3 "Labels rules". |
+
+**Stored shape as built.** aiqg-dashboard-be stores the matcher as one JSONB column `aiqg.route_rule.matcher` in the shared `go-aiqg-matcher` shape (`model`, `workflow_type`, `source_app`, `vendor`, `url_path`, `customer_header_match`, `labels`), decoded strictly. The Neo4j node above is the original design.
 
 #### Attribution / Timestamps (ISO-8601 UTC)
 
@@ -133,6 +136,27 @@ The editor reserves the system range; an attempt to write `priority < 10` via th
 ### `matchers.customer_header_match`
 
 A single header-and-value match. Header name comparison is case-insensitive (HTTP semantics); the value is compared via RE2 regex. To match on multiple headers, model them as multiple rules with descending `priority`, or wait for Phase 2 where the matcher block will be extended to accept an array.
+
+### Labels rules (as built 2026-12-13)
+
+A route rule can select on the request's `TAS-Labels` with `matcher.labels`. The main use is a Lab ▸ Model selection **locale group** (`model-selection-lab.md` §9.4).
+
+**Who evaluates.** The dashboard's policy resolver (`POST /internal/policy/resolve`, aiqg-dashboard-be `internal/handlers/internal_policy.go`), never the router. tas-llm-router 5.133.0+ sends the request's parsed TAS-Labels on both resolves (receipt and routing time) as `labels`, and always sends `labels_supplied: true`, even when the request carried none.
+
+**Fail-safe for older callers.** A resolve without `labels_supplied` (router < 5.133.0) has every labels-constrained rule **skipped**: it is never evaluated, and the walk continues to the next rule. The shared matcher would already refuse a request that lacks the label (a missing key never matches), but the resolver does not rely on that: a constraint the caller never sent is never checked against it. An older router never receives a matcher at all, only the resolution, so it cannot read a labels rule as match-all. Deploy order is therefore free; the router shipped first so that no window existed in which a labels rule could be saved and never fire.
+
+**Precedence.** The resolver walks enabled rules, first match wins:
+1. `priority` ascending. The operator's explicit order always decides: a labels rule never overtakes a non-labels rule of better (lower) priority, and vice versa.
+2. At **equal** priority, a rule that constrains `labels` before one that does not. It selects a subset of the traffic the other may also match (a locale group within a workflow), and the more specific rule winning a tie is what someone who wrote both expects.
+3. `name`, as the store orders, so the walk is deterministic.
+
+Tested in aiqg-dashboard-be `internal/handlers/route_rule_labels_test.go` (`TestResolve_LabelsRulePrecedence`).
+
+**Locale-group drafts and `matcher_origin`.** `POST /api/v1/route-rules` accepts `matcher_origin: {kind: "locale_group", tier, pack?}`. The server resolves the group to its member locales (every locale `simulate.LocaleTier` places in the tier), stores them explicitly in `matcher.labels.locale`, and records the resolution in `aiqg.route_rule.matcher_origin` (migration 084): `{kind, tier, pack, label, locales, resolved_from: "simulate.LocaleTier", resolved_at}`. It is the route-rule twin of `experiment.cohort_origin` (083) and follows the same rules:
+- A caller may restate the members, but only exactly: otherwise `400 matcher_origin_mismatch`. A bad kind or tier is `400 invalid_matcher_origin`; an invalid labels matcher (an empty value list, a key outside `[a-z][a-z0-9_]{0,39}`, both `locale` and `target_locale`) is `400 invalid_matcher`.
+- A draft with `matcher_origin` needs **Lab access** (`aiqg-lab` or the admin role; `403 lab_access_required`) and is **always created switched off**, whatever the body's `enabled` says.
+- A body `tenant_id` naming another tenant is `403 cross_tenant`. Every read and write is scoped to the caller's tenant, so another tenant's rule id is a 404.
+- A matcher patch that changes the locales clears `matcher_origin`; a patch cannot set one.
 
 ### Phase-2 placeholders — `workflow_type`, `time_window`
 
@@ -429,6 +453,10 @@ Per-request resolution is the latency-critical path. Budget: **≤ 1ms p99** add
 
 - **L1 cache** (gateway-local): `(tenant_id, request_fingerprint) -> resolved_bundle_id` with **60s TTL**, where `request_fingerprint = sha256(url_path | source_app | normalized_matched_headers)`. Eliminates the rule-list walk on the hot path for repeated request shapes.
 - **L2 cache** (gateway-local): the **full rule list** for a tenant, refreshed on demand or by Kafka invalidation. Keyed by `tenant_id`. The Neo4j query that backs an L2 fill is bounded by `tenant_id` and uses the `(tenant_id, enabled, priority)` index, so it returns in single-digit ms even with thousands of rules.
+
+**As built (checked 2026-12-13): neither cache exists.** The router calls `POST /internal/policy/resolve` on every AIQG request (`pkg/aiqg/policy/policy.go`, no cache), and the resolver lists the tenant's rules from PostgreSQL on every call. Nothing can serve one request's answer to another, so labels rules needed no cache-key change.
+
+**If the L1 cache is ever built**, its fingerprint must include everything a rule can match on, which now includes labels. To keep it bounded, project the request's labels onto the label keys the tenant's enabled rules constrain (the L2 rule list knows them), with `locale`/`target_locale` collapsed to the one effective locale in `matcher.NormalizeLocale` form, and leave every other label out. Two requests with different locales must never share an entry while a labels rule exists; two that differ only in a label no rule reads may.
 
 ### 9.2 Cache invalidation
 

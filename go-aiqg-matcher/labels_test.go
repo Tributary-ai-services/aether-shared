@@ -149,21 +149,45 @@ func TestLabelsParseRoundTripAndFields(t *testing.T) {
 	}
 }
 
-// Route rules are resolved by the dashboard's policy resolver, which receives
-// no labels; experiment cohorts are matched in the gateway, which has them.
+// Both gateway call sites supply labels since router 5.133.0: the cohort
+// matcher in the gateway, and the dashboard's policy resolver, which receives
+// the parsed TAS-Labels on each resolve.
 func TestLabelsCapability(t *testing.T) {
 	m := Matcher{Labels: map[string][]string{"locale": {"fr-CA"}}}
-	if err := m.ValidateFor(GatewayResolve); err == nil || !strings.Contains(err.Error(), "labels") {
-		t.Fatalf("route-rule capability must reject labels, got %v", err)
+	if err := m.ValidateFor(GatewayResolve); err != nil {
+		t.Fatalf("route-rule capability must accept labels: %v", err)
 	}
 	if err := m.ValidateFor(GatewayCohort); err != nil {
 		t.Fatalf("cohort capability must accept labels: %v", err)
 	}
-	if got := (Matcher{Vendor: []string{"openai"}}).ValidateFor(GatewayCohort); got == nil {
-		t.Fatal("cohort capability must still reject vendor, which the gateway never supplies")
+	for name, c := range map[string]Capability{"resolve": GatewayResolve, "cohort": GatewayCohort} {
+		if got := (Matcher{Vendor: []string{"openai"}}).ValidateFor(c); got == nil {
+			t.Fatalf("%s capability must still reject vendor, which the gateway never supplies", name)
+		}
 	}
 	if bad := m.Unsupported(Full); len(bad) != 0 {
 		t.Fatalf("Full supports everything, got %v", bad)
+	}
+}
+
+// The fail-safe an older caller relies on: a caller that sends no labels can
+// never be matched by a labels-constrained matcher, whatever else matches. A
+// labels rule is narrower than its other fields, never wider.
+func TestLabelsMatcherNeverMatchesWithoutLabels(t *testing.T) {
+	m := Matcher{Model: []string{"gpt-4o"}, Labels: map[string][]string{"locale": {"fr-CA"}}}
+	c := m.Compile()
+	for name, labels := range map[string]map[string]string{
+		"nil":          nil,
+		"empty":        {},
+		"other key":    {"channel": "app"},
+		"blank locale": {"locale": "  "},
+	} {
+		if c.Matches(Attrs{Model: "gpt-4o", Labels: labels}) {
+			t.Fatalf("%s: a labels matcher matched a request without the label", name)
+		}
+	}
+	if !c.Matches(Attrs{Model: "gpt-4o", Labels: map[string]string{"locale": "fr_ca"}}) {
+		t.Fatal("fr_ca is fr-CA")
 	}
 }
 
