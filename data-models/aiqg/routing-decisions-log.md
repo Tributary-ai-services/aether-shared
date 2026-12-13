@@ -78,6 +78,32 @@ the caller's model to the tier's provider, which 404'd while the routing reason
 claimed the request had moved. A failure on the tier entered this way resumes
 the chain at the *next* tier.
 
+**Every strategy chooses only among providers that serve the model (2026-12-13, tas-llm-router 5.132.0).**
+Cost, performance, round-robin, a rule's `weighted` and `expected_cost`
+selection, and the router-built fallback list all start from the healthy
+providers that *serve* the request's model; before this, cost and round-robin
+ranked every healthy provider and could choose one that 404s on the model.
+"Serves" is read from the provider's capability card (its configured `models:`
+list), the same card `GET /v1/models` renders, so the catalogue and the routing
+cannot disagree. A model also matches a listed entry when it is that entry's
+**dated snapshot** (`-YYYYMMDD` or `-YYYY-MM-DD`, e.g. `gpt-4o-mini-2024-07-18`
+→ `gpt-4o-mini`); nothing looser — no `-latest`, no case folding, and an
+undated id never matches a dated listing. Registry aliases (`registry.enabled`,
+default off) are resolved before selection. A provider with **no** model list
+still counts as serving everything (the #151 posture for pins).
+`routing_reason` gains `not considered (do not serve <m>): <providers>`.
+When no provider can take the model the request fails with a stated reason:
+**404** `model <m> is not served by any configured provider` when none is
+configured for it (what `GET /v1/models/{m}` and the vendors answer for an
+unknown model; a retry cannot help), and **503** when the providers that serve it
+are unavailable (unhealthy, breaker open, not permitted), the status every
+"no healthy provider" failure already had. A pin that does not serve the model
+still escapes to the chain or the strategy as above, never to a non-serving
+provider. Measured before shipping: across the 7 days to 2026-12-13, all 6,266
+live (non-probe) `event_metrics` rows asked for a model their serving provider
+lists, and 100% of routed requests already took the `specific` strategy, so no
+tenant's routing changed.
+
 **A customer's per-request key stays with the provider it was sent for.** When
 routing moves a request off the provider it was aimed at (an unusable pin, a
 denied vendor, an open breaker, affinity), a `TAS-Upstream-Authorization` key
