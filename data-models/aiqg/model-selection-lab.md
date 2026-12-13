@@ -97,7 +97,7 @@ The verdict is one sentence built from the evidence. It never restates a number 
 | Only simulated evidence exists for the segment | "Every figure for this locale group is a simulated estimate from the EV Training & Localization pack. Nothing here has been measured on your traffic." |
 | Nothing measured | "Nothing has been measured for Support answers yet. Start a shadow comparison to collect evidence without changing what users get." |
 
-No "Why?" control on this page in phase A, because Ask has no subject kind for a comparison (guide §8.12). A `{kind: "model_comparison", segment, candidate}` subject is listed as later work (§8, UI-9).
+No "Why?" control on this page in phase A, because Ask had no subject kind for a comparison (guide §8.12). It has one now: the `model_selection` subject (phase E) puts "Why?" on every workflow and locale-group comparison row, and since 2026-12-13 on every workload-class row (§10a.7).
 
 ### 4.3 "What are you choosing for?": the segment picker
 
@@ -518,7 +518,7 @@ Rules the endpoint enforces so the UI cannot get them wrong: it computes no delt
 | UI-6 | "What the quality figure can and cannot show" card | S |
 | UI-7 | Shadow dialog with the spend estimate; `shadow_eval_pct` added to `ExperimentGuardrails` (`dashboardApi.ts:2883-2886`) | S |
 | UI-8 | Prefill handoff into `ExperimentWizard` and the Govern rule editor (query-state or a Redux draft; no new pages) | S |
-| UI-9 | (later) "Why?" on a comparison line, after a `model_comparison` Ask subject exists | M (with backend) |
+| UI-9 | ✔ "Why?" on a comparison line: the `model_selection` Ask subject (phase E: workflow and locale-group rows; §10a.7: workload-class rows) | M (with backend) |
 | UI-10 | Tests: catalogue-driven list (a model added to a capabilities fixture appears with no code change); `unpriced` → `—`; `$0` → Free; below-minimum → no value; no cross-tier delta; contrast pairs for the new chips (`themeContrast.test.ts`) | S |
 
 ---
@@ -768,6 +768,38 @@ PRs: aether-shared#173 (the `go-aiqg-workload` wire shape), tas-llm-router#303, 
 - **EV Motors:** no imported traces, so no Imported column.
 - **Live column, every tenant:** empty until the router deploys. Every live request in the window is "not classified" (7 days: TAS 51, demo 8, EV Motors 19).
 - **After the router deploys:** EV Motors' hourly demo scheduler (about 8 requests an hour over 5 models, aiqg-dashboard-be#380) is the first live class evidence. At that rate a model reaches the 100-request cost floor in about three days of a 7-day window.
+
+### 10a.7 "Why?" on workload-class rows (2026-12-13)
+
+Each row of the class table ("Models seen in this class") has a "Why?", which opens Home's answer panel in a row directly under it, as the workflow rows do.
+
+**Subject.** The existing `model_selection` subject, with a third segment kind rather than a new subject kind:
+
+```json
+{"kind": "model_selection", "segment_kind": "workload_class", "segment": "code.modification",
+ "provider": "anthropic", "model": "claude-haiku-4-5", "days": 7}
+```
+
+A new kind would have needed its own offer, its own tool and its own visibility rule, and all three would have been copies: a class row is a comparison row with a different evidence shape. So it rides on everything the workflow rows already have: `offers.model_selection` on `GET /ask`, Lab access (`lab_access.go`), the `model_selection` tool a pin re-runs, and the Ask budget, which is checked before any class is read.
+
+- `segment` is a class id and is required (the page's `""`, meaning "the busiest class", is not a row anyone pressed). `pack` is refused. An empty or over-long segment is 400 `invalid_subject`.
+- The evidence is the class comparison `GET /lab/model-selection?segment_kind=workload_class` serves (`LabModelSelectionHandlers.Comparison` → `workloadClass`), narrowed to the model's row. Nothing on the page is sent as a figure.
+- **404 `subject_not_found`**, with one body for every case, so a "Why?" never confirms that a class or model exists: no Lab access, Lab not configured, an id that is not a class in the seed space, a model that is not in this tenant's class comparison, and the wrong provider. The tool takes no tenant, so another tenant's class models are unreachable, including when the model calls the tool itself (tested with a model and an imported cell that exist only in a second tenant).
+
+**Seed evidence** (the first "How we know" card), in four tiers that are never combined:
+
+| Tier | Rows |
+|---|---|
+| (none) | group and fit reasons; price |
+| `live (early estimate)` | requests, cost per 1,000 requests, finished cleanly, median latency, each with n, minimum, enough and needed; the same-tier comparison with today's model. Judged quality is present with no value and no `needed`, and says why: judged scores are keyed by workflow, so more samples would never produce one |
+| `imported` | turns, with the 30-turn floor; above it, cost per 1,000 requests at the model's price and each outcome signal with its rate, n and coverage; source, class-space and extractor versions, update time, staleness; "supporting evidence only, never a reason to switch" |
+| `classifier` | the class (label, description, origin, status, class space, and whether it is a seed prior or measured); one "assigned when" row per rule in the class, in the rule's own words with its confidence; how assignment works (structural `workload_features` only, never text; a request without usable features is never guessed into a class); live requests in this class; live requests with features across every class; live requests not classified, by reason; the share of live requests that carried features ("the live tier speaks only for these"); imported turns in the class, all models |
+
+The notes say the gating tier is `none`, that nothing on a class gates a routing decision, and carry the page's own Live and Imported tier notes (including the truncation note when a window held more events than one read takes). Shadow reads "Shadow comparisons need an experiment cohort that selects the class, which arrives later"; there is no simulated tier.
+
+**UI.** `CandidateWhyProvider` now wraps the class comparison card; `candidateWhy` returns a value for `workload_class` segments, naming the class id from the response (so the busiest-class default resolves to an id). The button is hidden where Ask is off, the allowance is used up, another organization is active, or `offers.model_selection` is false, exactly as elsewhere. The question reads "What does the evidence say about *model* for the *class* workload class over the last *N* days?".
+
+**Not covered.** As on the workflow rows, today's model (the incumbent card) has no "Why?"; a candidate row does. A class can still not be selected by a cohort or rule (D3), so the answer can motivate an experiment only once D3 exists.
 
 
 ---
