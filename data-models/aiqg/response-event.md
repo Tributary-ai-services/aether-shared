@@ -13,8 +13,8 @@ kafka_topic: tas.aiqg.response.v1
 storage: TimescaleDB hypertable aiqg.response_events
 partition_key: complete_at
 primary_key: (response_event_id, complete_at)
-version: 1.7.0
-last_updated: 2026-12-07
+version: 1.7.1
+last_updated: 2026-12-13
 status: spec draft
 ```
 
@@ -89,7 +89,7 @@ data: <ResponseEvent JSON, see §2.2>
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `vendor` | enum | No | from req | Denormalized from the [[request-event]] routing decision (`openai`, `anthropic`, …). Lets per-vendor cost/token dashboards read the response stream directly without joining the request event, and survives a lost request event (see [§12 KI-2](#12-known-issues)). |
-| `model` | text | No | from req | Denormalized vendor model id (e.g. `gpt-4o-mini`, `claude-haiku-4-5-20251001`). Same source as [[request-event]] `model`; powers per-model rollups in [[aggregated-metrics]] (the `model` scope dimension). |
+| `model` | text | No | from req | Denormalized vendor model id (e.g. `gpt-4o-mini`, `claude-haiku-4-5-20251001`). Same source as [[request-event]] `model`; powers per-model rollups in [[aggregated-metrics]] (the `model` scope dimension). Always the model actually **sent** to `vendor`: when routing enters a route rule's fallback chain before any attempt (an unusable pin — breaker open, unhealthy, denied, or not serving the model — starts at the first usable tier), the tier's model is sent and recorded here, and `requested_model` keeps the caller's (1.7.1). |
 | `routed_vendor` | text | No | absent | Present **only** when a provider other than the one routing chose served this response (Plan #23 R5): the provider NAME routing chose. Then `vendor`/`model` name the provider that actually served, which is what cost is priced and billed against. Before 1.5.0 a fallback response kept the routed vendor, so it was priced against the provider that had just failed. |
 | `fallback_from` | text[] | No | absent | Present with `routed_vendor`: every provider NAME that failed, or was skipped (BYOK-only tenant with no stored key for it), before the one that served, in order. Groundwork for B4's "traffic moved to vendor X" feed; also counted on `llm_router_provider_fallback_total{from,to,path,outcome}`. |
 | `requested_model` | text | No | absent | The model the caller asked for: the request body's `model`, before an experiment override, registry resolution or any fallback (1.6.0). Present on every chat request. `requested_model != model` is the filter for "served by something other than what was asked". Same value as [[request-event]] `requested_model`. |
@@ -763,6 +763,7 @@ If `account.compliance_hold = true`, the retention policy on `aiqg.response_even
 | 1.4.0 | 2026-12-01 | Added `labels` (§2, Request Labels) from the `TAS-Labels` header. Reaches `event_metrics.raw` unchanged; no column. | Live traffic needs the free-form labels simulated traffic carries (ev-localization `target_locale` / `content_type` / `risk`, and `channel`). |
 | 1.5.0 | 2026-12-05 | Added `routed_vendor`, `fallback_from` (§2). A cross-provider fallback now restamps `vendor`, `model`, `credential_source` and `credential_id` to the call that served. Additive, omitempty: a response served by its routed provider is byte-identical. | Plan #23 R5 (tas-llm-router): any configured provider can be a fallback target, so the event must say which one served and which ones failed. |
 | 1.7.0 | 2026-12-11 | Added `breaker_skips`, `breaker_transitions` (§2, Routing Attribution). Additive, omitempty: a request the breaker did not touch is unchanged. | B4 follow-up: a request steered away from a tripped vendor before any attempt left no trace, so the Speed and uptime feed had to say breaker trips were not shown. |
+| 1.7.1 | 2026-12-13 | No new fields. `model` is now the model actually sent when routing entered a fallback-chain tier before any attempt; `routing_reason` adds `sent model <m> to <provider> (requested <m0>)`. | AIQG-149 (tas-llm-router 5.131.0): an escaped pin sent the CALLER's model to the tier's provider, which 404'd, while `routing_reason` said the request had moved to the tier's model (found by the 2026-12-12 breaker live proof). |
 | 1.6.0 | 2026-12-07 | Added `requested_model`, `requested_vendor`, `fallback_hops`, `attempt_count`, `fallback_used`, `routing_reason` (§2, Routing Attribution). `routed_vendor`/`fallback_from` unchanged. Additive, omitempty. | AIQG-139: a same-provider chain hop (route rule `openai/gpt-3.5-turbo` → `openai/gpt-4o-mini`, live test on router 5.125.0) left no trace — no `routed_vendor`, no `fallback_from`, and both events carried only the served model. |
 
 ### Non-Breaking Change Posture
