@@ -321,7 +321,7 @@ CREATE INDEX ON aiqg.team_member_history (tenant_id, aether_team_id, valid_from 
 | `aiqg-admin` (realm role, existing) | deployment | admin of the caller's own tenant; **not** an org role. With the multi-org viewer on it does not travel into a switched org, and the cross-tenant activity report needs `aiqg-platform-operator` instead (§5.4) |
 
 - **An org must have at least one owner** (Aether enforces it). A team without an owner/admin forwards to its org's owners and is flagged "no manager" in Settings.
-- **Audit:** structure changes are audited where they are made (aether-be); AIQG's own writes (token placement, targets, workflow owners, `user_key` mappings, the person-visibility setting) append to `aiqg.audit_log` (`org.token.placed`, `org.target.set`, `org.workflow_owner.set`, `org.user_key.mapped`, `org.person_visibility.set`) **in the same transaction**, fail-closed. This is stricter than the current best-effort `sdlc.workflow.renamed`.
+- **Audit:** structure changes are audited where they are made (aether-be); AIQG's own writes (token placement, targets, workflow owners, `user_key` mappings, the person-visibility setting) append to `aiqg.audit_log` (`org.token.placed`, `org.target.set`, `org.workflow_owner.set`, `org.user_key.mapped`, `org.person_visibility.set`, `org.unit.lab_access.set`) **in the same transaction**, fail-closed. This is stricter than the current best-effort `sdlc.workflow.renamed`.
 
 ### 5.2 Token placement: the org pays (D5)
 
@@ -547,6 +547,22 @@ Each org can set the four numbers status and drift are judged by, in Lab ▸ Rul
   - `PUT /api/v1/lab/rules` (Lab access **and** org owner/admin, else `403 org_manager_required`) with all four fields, or `{"reset": true}` to delete the org's row. Out of bounds is `400 invalid_lab_rules` with `field`. Answers as GET plus `changed`. Every change writes one `org.lab_rules.set` audit row (`resource_type` `org_setting`) with the actor and `metadata.from` / `metadata.to`, each the four values and their `source`; an unchanged save writes nothing.
   - `POST /api/v1/lab/rules/preview` (Lab access; body as PUT; `period`/`from`/`to`/`judge` as `/metrics/units`, default `7d`, range-judged) → a dry run on the org map's read (`view=reported`): `{current, proposed, view, from, to, units_compared, units_changed, cells_changed, states: {current, proposed}, changed: [{unit_id, name, kind, metrics: [{metric, from, to}]}]}`, where each state is `{state, label, status, drift, rank}` and `state` is one of `on`, `on_improving`, `on_slipping`, `off`, `off_improving`, `off_worse`, `no_target`, `no_target_improving`, `no_target_worse` (the UI's `statusView`). It writes nothing.
 - **Not these rules:** the alert evaluator's `drift_composite` / `drift_cost` subscriptions and `/metrics/drift` (a tenant-wide 7-day comparison with a per-subscription threshold, a different signal), the vendor strip's minimum of 20 requests for an uptime figure (`MinVendorUptime`), and Simulate's generated demo targets (built around the default band).
+
+### 8.1.3 Modelling access per unit (Plan #23 B7)
+
+The second way into the Lab, beside the realm roles. An org owner or admin switches **modelling access** on for one org unit (an Aether team id, or the tenant id for the whole org). Every member of that unit **and of every unit below it** then has Lab access. It is off by default. The realm-role path is unchanged: `aiqg-admin` (`ADMIN_MANAGEMENT_ROLE`) and `aiqg-lab` (`LAB_ROLE`) still give Lab access on their own.
+
+- **Storage:** `aiqg.org_unit_lab_access` (migration `085`): one row per unit that was ever switched, `(tenant_id, unit_id)` primary key, `lab_access` boolean, `updated_by`, `updated_at`. No row means off. Switching off keeps the row with `lab_access = false`, so it always names who last changed it.
+- **Audit:** every change writes one `org.unit.lab_access.set` row to `aiqg.audit_log` in the same transaction (`resource_type` `org_unit`, `resource_id` the unit, `metadata` `{unit_id, from, to}`, the actor's sub and email; `acting_from_tenant` when made through the multi-org viewer). A change to the value the unit already has writes nothing. A failed audit write changes nothing.
+- **Who may switch it:** the org's owners and admins (the org row of `team_member_history`). Not a team manager (the grant covers sub-teams), and not `aiqg-admin` alone, a realm role that does not make someone the org's owner or admin. Anyone else: `403 org_manager_required`. The unit must be the org or one of its active teams, else `422 unit_not_in_org`.
+- **Who it reaches** (`handlers.LabUnitAccess`): the caller's memberships in their **own** org (the JWT tenant), walked up through each team's parents to the org. A membership in a deleted (archived) team confers nothing, and a deleted team passes nothing down. When several grants apply, the one nearest the person's own unit is reported.
+- **Read per request.** Nothing caches it: switching it off takes effect on the member's next request, with no sign-out. (The realm role, by contrast, needs a new token.)
+- **Never across orgs.** Only people whose JWT tenant is the org benefit. A request switched into another org through the multi-org viewer (`X-AIQG-Tenant`) never gets Lab access from a unit grant, in either org, and every Lab write is home-org only anyway (`tenant_switch_unsupported`). Someone whose home org is B gets nothing from being a member of A's granted unit.
+- **Fail-closed.** If the grants or the memberships cannot be read, the answer is "no unit access" (logged); the realm roles still apply.
+- **API:**
+  - `GET /api/v1/org/lab-access` (member of the org or of any of its teams, `aiqg-admin`, platform operator; switchable) → `{grants: [{unit_id, set_by, set_at}], can_edit}`. Only units with access on are listed. `set_by` is blank for a viewer who may not see the org's people (D11, §12). `can_edit` = the caller is an owner or admin of the org.
+  - `PUT /api/v1/org/teams/:id/lab-access` `{"enabled": true|false}` (org owner/admin; switchable, org-gated) → `{unit_id, enabled, changed}`. A body without a boolean `enabled` is `400 invalid_lab_access`.
+- **Where it is applied:** `GET /api/v1/me` (`lab_access`, `lab_access_source`) and every Lab-gated route (§10, `lab_access_required`).
 
 ### 8.2 Needs your attention
 
@@ -860,6 +876,9 @@ CREATE TABLE aiqg.mcp_connection (
 | GET | `/api/v1/followups/:id` | sender, recipient, cc; `aiqg-admin` read-only — with the frozen view |
 | POST | `/api/v1/followups/:id/events` | recipient, cc or sender |
 | GET / PUT | `/api/v1/org/person-visibility` (`PERSON_VISIBILITY_SETTING_ENABLED`) | GET: org member. PUT: the org's owner only (§12) |
+| GET | `/api/v1/org/lab-access` (Plan #23 B7, §8.1.3) | member of the org or of any of its teams |
+| PUT | `/api/v1/org/teams/:id/lab-access` `{enabled}` (§8.1.3) | org owner/admin |
+| GET | `/api/v1/me` (header ignored) | signed-in user — `{sub, tenant_id, admin, lab_access, lab_access_source}` for the caller's own org (§10.2) |
 | POST | `/api/v1/ask` (whole answers; optional `subject` for "Why?", §9.4) | org member or any team's member, viewer-scoped; a subject outside the view is 404 |
 | GET / POST / DELETE | `/api/v1/home/pins` | the viewer |
 | GET / PUT / DELETE | `/api/v1/home/layout` (resolved layout; PUT writes the viewer's own; DELETE or a null layout resets) | the viewer |
@@ -958,6 +977,32 @@ Which rows a unit holds:
 Every write is tenant-scoped from the JWT and audited fail-closed (§5.1). The `/admin/users` fix (F1) is a precondition for every member picker.
 
 ---
+
+### 10.2 Lab access: `GET /api/v1/me` and the gated routes (Plan #23 B7)
+
+`GET /api/v1/me` answers what the signed-in caller may open, for their own (JWT) org. `X-AIQG-Tenant` never changes it.
+
+```json
+{ "sub": "…", "tenant_id": "…", "admin": false, "lab_access": true, "lab_access_source": "unit:6f1c…" }
+```
+
+- `admin`: holds `ADMIN_MANAGEMENT_ROLE` (default `aiqg-admin`).
+- `lab_access`: `admin`, **or** holds `LAB_ROLE` (default `aiqg-lab`), **or** a unit grant reaches the caller (§8.1.3). Blank role settings fall back to the defaults, never to everyone.
+- `lab_access_source`: where it comes from, checked in this order: `"admin"`, `"lab_role"`, `"unit:<unit_id>"` (the granted unit, the tenant id for an org-wide grant). `null` when `lab_access` is false. Added in B7's second half; older backends do not send it.
+- `403 identity_required` with no subject.
+
+The same rule (`labAccessFor`, `internal/handlers/lab_access.go`) gates, with `403 lab_access_required`:
+
+| Route | Since |
+|---|---|
+| `POST /experiments`, `PATCH /experiments/:id`, `POST /experiments/:id/transition` (and `guardrails.shadow_eval_pct > 0`) | BE-7 |
+| `DELETE /experiments/:id` (archive) | B7 — BE-7 had left it open; an org owner or admin can always switch modelling access on for themselves |
+| `POST /imports/score` (spends judge budget) | B7 |
+| `GET /lab/model-selection`, `GET`/`PUT /lab/rules`, `POST /lab/rules/preview`, route-rule drafts with `matcher_origin`, Ask `model_selection` subjects | earlier; now also open to unit grants |
+
+**Not gated:** `/workload-labels` (Traffic Explorer's "Label this segment"), `POST /imports/web` (Settings ▸ Import), `POST /imports/code` (data plane, CLI uploaders), every read, and anything already gated by an org role or the platform-operator role. The message names both ways in: the `aiqg-lab` role in Settings ▸ Admin, or modelling access for the team in Settings ▸ Organization.
+
+**Machine callers:** none. A 30-day check (2026-12-15) of the router, the demo scheduler (`aiqg/aiqg-demo-scheduler`, which only calls the gateway's `/v1/chat/completions`), every TAS repo and Loki (`{namespace="aiqg"}`, `{namespace="ingress-nginx"}`) found only browser `GET /experiments`. The gated routes sit on the Keycloak-JWT group, which refuses an AIQG token with `401`; a Keycloak service-account JWT is an ordinary caller and needs the `aiqg-lab` role. No service-token exemption exists.
 
 ## 11. UI (aiqg-ui)
 

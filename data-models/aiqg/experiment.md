@@ -133,23 +133,26 @@ GET    /internal/experiments?tenant=…       gateway cache-load (Internal-Auth)
 Validation: ≥2 variants, exactly one `control`, weights sum to 100, `max_traffic_pct`
 ≤ tenant ceiling.
 
-**Lab access on writes** (model-selection-lab.md BE-7, aiqg-dashboard-be#368).
-`POST /experiments`, `PATCH /experiments/{id}` and `POST /experiments/{id}/transition`
-need Lab access: the admin role (`ADMIN_MANAGEMENT_ROLE`, default `aiqg-admin`) or
-`LAB_ROLE` (default `aiqg-lab`), the same rule `GET /api/v1/me` reports as
-`lab_access`. A blank setting falls back to the default role, never to everyone.
-Without it the write is refused before any lookup:
+**Lab access on writes** (model-selection-lab.md BE-7, aiqg-dashboard-be#368;
+Plan #23 B7). `POST /experiments`, `PATCH /experiments/{id}`,
+`POST /experiments/{id}/transition` and, since B7, `DELETE /experiments/{id}` need
+Lab access: the admin role (`ADMIN_MANAGEMENT_ROLE`, default `aiqg-admin`),
+`LAB_ROLE` (default `aiqg-lab`), or modelling access switched on for a unit the
+caller is in or below (org-structure-and-attribution.md §8.1.3) — the same rule
+`GET /api/v1/me` reports as `lab_access`. A blank setting falls back to the
+default role, never to everyone. Without it the write is refused before any lookup:
 
 ```json
 403 {"error":{"code":"lab_access_required",
-      "message":"Creating an experiment needs Lab access (the aiqg-lab role, or an administrator). An administrator can grant aiqg-lab in Settings ▸ Admin."}}
+      "message":"Creating an experiment needs Lab access: the aiqg-lab role (or an administrator), or modelling access switched on for your team. An administrator can grant aiqg-lab in Settings ▸ Admin; an org owner or admin can switch on modelling access for a team, which covers its sub-teams, in Settings ▸ Organization."}}
 ```
 
 A body whose `guardrails.shadow_eval_pct` is above 0 gets the same code with a
 message naming the shadow comparison, because shadow replays are billed. The
-reads and `DELETE` (archive, which only ever stops an experiment) are not gated.
-The routes are home-only for the multi-org viewer, so the roles checked are the
-caller's own. The gateway's `GET /internal/experiments` (Internal-Auth) and the
+reads are not gated. `DELETE` (archive) was left open by BE-7 so a non-Lab admin
+could stop an experiment; B7 gates it, since an org owner or admin can always
+switch modelling access on for themselves. The routes are home-only for the
+multi-org viewer, so the roles and unit grants checked are the caller's own. The gateway's `GET /internal/experiments` (Internal-Auth) and the
 auto-stop worker (store call, not HTTP) are unaffected.
 
 ## Shadow results: the `pairwise` block (model-selection-lab.md BE-3, BE-4)
