@@ -307,7 +307,7 @@ data:
         relabel_configs:
         - source_labels: [__meta_kubernetes_service_name]
           action: keep
-          regex: aiqg-dashboard-be|aiqg-dashboard-be-public
+          regex: aiqg-dashboard-be|aiqg-dashboard-be-public|aiqg-label-worker
         - source_labels: [__meta_kubernetes_service_name]
           target_label: service
         - source_labels: [__meta_kubernetes_namespace]
