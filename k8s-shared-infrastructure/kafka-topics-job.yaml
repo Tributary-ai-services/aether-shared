@@ -73,6 +73,23 @@ spec:
               --config retention.ms=2592000000
           done
 
+          # Content topic (Plan #24 1b): the text of the AIQG exchanges a
+          # labeling model selects, published by tas-llm-router for
+          # aiqg-dashboard-be's label worker. Customer text, so kept 72 hours
+          # only: long enough for the worker to catch up after an outage, and
+          # no longer. Keyed by response_event_id.
+          for TOPIC in tas.aiqg.content.v1; do
+            echo "Creating topic: $TOPIC"
+            kafka-topics --bootstrap-server "$KAFKA" \
+              --create \
+              --if-not-exists \
+              --topic "$TOPIC" \
+              --partitions 6 \
+              --replication-factor 1 \
+              --config cleanup.policy=delete \
+              --config retention.ms=259200000
+          done
+
           echo "Listing all topics:"
           kafka-topics --bootstrap-server "$KAFKA" --list
           echo "Topic creation complete."
