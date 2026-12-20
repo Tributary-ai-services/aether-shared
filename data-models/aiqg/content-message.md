@@ -34,6 +34,7 @@ The topic is off unless both `AIQG_CONTENT_TOPIC` and a prefix are set. Track B 
 | `aiqg_account_id`, `source_app` | string | From the token. |
 | `vendor`, `model` | string | From the routing snapshot, the same source as the response event's `model`, so rows join to `aiqg.event_metrics`. |
 | `labels` | object | The request's `TAS-Labels`, verbatim. |
+| `flow_id` | string, optional | The response event's effective workflow id: `TAS-Flow-Id`, else the traceparent trace id, else the linked or anchor flow. The same value the response event carries. Absent when the request has no flow. Added for Plan #24 1e (the translation judge excludes every vendor seen under it). |
 | `system` | string | Every system message, joined with newlines. |
 | `last_user` | string | The last user message. The worker extracts the source segment from it with the model's prompt templates (D3); the gateway never interprets it. |
 | `output` | string | The assistant text, as the caller received it. |
