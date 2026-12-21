@@ -262,3 +262,36 @@ func TestJudgedFloorAloneIsAValidRule(t *testing.T) {
 		t.Fatal("min_judged_efficacy above 100 was accepted")
 	}
 }
+
+func TestCellFromLabelsValidate(t *testing.T) {
+	ok := Signals{MinEfficacy: 80, CellFromLabels: []string{"target_locale", "content_type"}}
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("valid cell rule refused: %v", err)
+	}
+	for name, s := range map[string]Signals{
+		"duplicate": {MinEfficacy: 80, CellFromLabels: []string{"target_locale", "Target_Locale"}},
+		"empty":     {MinEfficacy: 80, CellFromLabels: []string{" "}},
+		"too many":  {MinEfficacy: 80, CellFromLabels: []string{"a", "b", "c", "d", "e"}},
+		"no floor":  {CellFromLabels: []string{"target_locale"}},
+	} {
+		if err := s.Validate(); err == nil {
+			t.Errorf("%s: expected refusal", name)
+		}
+	}
+	if (Signals{CellFromLabels: []string{"x"}}).IsZero() {
+		t.Error("a block naming cell labels is not zero")
+	}
+}
+
+func TestSufficientIsEvidenceNotScore(t *testing.T) {
+	s := Signals{MinEfficacy: 90, MinSamples: 10}
+	if !s.Sufficient(QualitySignal{Samples: 10, Efficacy: 1}) {
+		t.Error("10 samples against a floor of 10 is sufficient even with a failing score")
+	}
+	if s.Sufficient(QualitySignal{Samples: 9, Efficacy: 100}) {
+		t.Error("9 samples is thin however good the score")
+	}
+	if s.Sufficient(QualitySignal{Samples: 500, Stale: true}) {
+		t.Error("stale is never sufficient")
+	}
+}

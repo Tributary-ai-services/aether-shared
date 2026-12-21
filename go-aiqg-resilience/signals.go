@@ -146,7 +146,30 @@ type Signals struct {
 	ExcludeSynthetic *bool `json:"exclude_synthetic,omitempty"`
 	// OnInsufficientData selects behaviour below the sample floor.
 	OnInsufficientData InsufficientDataPolicy `json:"on_insufficient_data,omitempty"`
+	// CellFromLabels names the request labels that pick a quality cell, in the
+	// label model's axis order (e.g. ["target_locale","content_type"]). When
+	// set, the gate reads the cell's own aggregate first, then the locale
+	// tier's, then the workflow's, taking the first level whose evidence
+	// clears the sample floor — Plan #24 2a.
+	//
+	// A level is chosen by its EVIDENCE, never by its score. Picking whichever
+	// level looked best would let a thin, flattering cell outvote the
+	// workflow's well-measured figure, which is the opposite of what a floor
+	// is for.
+	CellFromLabels []string `json:"cell_from_labels,omitempty"`
 }
+
+// Signal levels, most specific first. A QualitySignal with no Level is a
+// workflow-level aggregate, which is all that existed before cells.
+const (
+	LevelCell       = "cell"
+	LevelLocaleTier = "locale_tier"
+	LevelWorkflow   = "workflow"
+)
+
+// MaxCellLabels bounds CellFromLabels. Cells are small grids; a longer list is
+// almost certainly a mistake, and every extra axis divides the evidence.
+const MaxCellLabels = 4
 
 // Default sample floor and staleness. 200 is deliberately high relative to
 // current volume: on today's data NOTHING clears it, so gating is a no-op — the
@@ -161,7 +184,7 @@ const (
 func (s Signals) IsZero() bool {
 	return s.MinEfficacy == 0 && s.MinJudgedEfficacy == 0 && s.MaxAssuranceSeverity == "" &&
 		s.MinSamples == 0 && s.MaxStalenessHours == 0 &&
-		s.ExcludeSynthetic == nil && s.OnInsufficientData == ""
+		s.ExcludeSynthetic == nil && s.OnInsufficientData == "" && len(s.CellFromLabels) == 0
 }
 
 // Excludes reports whether the tenant wants synthetic traffic dropped.
@@ -213,10 +236,25 @@ func (s Signals) Validate() error {
 		s.OnInsufficientData != InsufficientIgnore && s.OnInsufficientData != InsufficientExclude {
 		errs = append(errs, fmt.Sprintf("on_insufficient_data %q is not ignore or exclude", s.OnInsufficientData))
 	}
+	if len(s.CellFromLabels) > MaxCellLabels {
+		errs = append(errs, fmt.Sprintf("cell_from_labels may name at most %d labels", MaxCellLabels))
+	}
+	seen := make(map[string]bool, len(s.CellFromLabels))
+	for _, l := range s.CellFromLabels {
+		k := strings.ToLower(strings.TrimSpace(l))
+		if k == "" {
+			errs = append(errs, "cell_from_labels must not contain an empty label")
+			continue
+		}
+		if seen[k] {
+			errs = append(errs, fmt.Sprintf("cell_from_labels names %q twice", k))
+		}
+		seen[k] = true
+	}
 	// A gate with no threshold gates nothing. Refusing it beats storing a rule
 	// whose author believes quality is being enforced.
 	if s.MinEfficacy == 0 && s.MinJudgedEfficacy == 0 && s.MaxAssuranceSeverity == "" &&
-		(s.MinSamples > 0 || s.MaxStalenessHours > 0 || s.OnInsufficientData != "") {
+		(s.MinSamples > 0 || s.MaxStalenessHours > 0 || s.OnInsufficientData != "" || len(s.CellFromLabels) > 0) {
 		errs = append(errs, "no quality floor is set (min_efficacy, min_judged_efficacy or max_assurance_severity), so nothing is gated and the other settings have no effect")
 	}
 	if len(errs) > 0 {
@@ -232,6 +270,13 @@ func (s Signals) Validate() error {
 type QualitySignal struct {
 	Model    string `json:"model"`
 	Workflow string `json:"workflow,omitempty"`
+	// Level is LevelCell or LevelLocaleTier for a cell-scoped aggregate; empty
+	// (or LevelWorkflow) for the workflow aggregate. Cell-scoped rows are sent
+	// only for the request's own cell, so a reader never has to match keys.
+	Level string `json:"level,omitempty"`
+	// CellKey names the cell or tier the row describes, for the event and the
+	// UI ("target_locale=fr-CA|content_type=course_text", "tier=high|content_type=course_text").
+	CellKey string `json:"cell_key,omitempty"`
 	// Efficacy is the mean efficacy score (0-100).
 	Efficacy float64 `json:"efficacy"`
 	// EfficacyCoverage is the share of samples that carried an efficacy score
@@ -260,6 +305,13 @@ type QualitySignal struct {
 	UpdatedAt string `json:"updated_at,omitempty"`
 	// Stale marks an aggregate past its staleness bound.
 	Stale bool `json:"stale,omitempty"`
+}
+
+// Sufficient reports whether an aggregate's evidence clears the rule's sample
+// floor and staleness bound — the test that decides which level a cell-aware
+// gate reads. It says nothing about whether the aggregate passes the floors.
+func (s Signals) Sufficient(sig QualitySignal) bool {
+	return sig.Samples >= s.MinSamplesOrDefault() && !sig.Stale
 }
 
 // GateResult explains a gating decision, for the event and the UI.
