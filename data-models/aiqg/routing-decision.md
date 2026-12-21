@@ -465,6 +465,33 @@ Four rules make this safe:
 perfect performance" — so it is already gate-shaped, and it complements
 `constraints` exactly.
 
+#### Floors per cell (`cell_from_labels`, Plan #24 2a)
+
+```jsonc
+"signals": { "min_efficacy": 90, "min_judged_efficacy": 85, "min_samples": 30,
+             "cell_from_labels": ["target_locale", "content_type"] }
+```
+
+A rule naming `cell_from_labels` gates on the request's own cell first. The
+resolver sends, beside the workflow aggregates, up to two rows per model scoped
+to the request: `level: "cell"` (that locale × content type, live traffic only,
+from `aiqg.model_cell_quality`) and `level: "locale_tier"` (every cell in the
+locale's tier with the same content type, pooled by sample count). The gateway
+reads **cell → locale tier → workflow** and takes the **first level whose evidence
+clears `min_samples`** (and is not stale), never the best-scoring one: a thin,
+flattering cell must not outvote a well-measured workflow figure. The level used
+is recorded per candidate on the event as `signal_levels`.
+
+- Simulated rows never gate — the same rule as `exclude_synthetic`.
+- Cell rows carry no assurance of their own; they inherit the workflow row's
+  worst severity for the same model, so moving to a cell can never relax the
+  assurance gate.
+- At cell and tier level the judged figure is the translation judge (rubric
+  `translation_judge@1`), rescaled to 0–100; `min_judged_efficacy` applies to it
+  as written.
+- A locale outside the tier table gets no tier row and falls straight to the
+  workflow.
+
 #### Two efficacy floors, not one blended number
 
 `min_efficacy` is **structural**: efficacy is scored from the vendor's
