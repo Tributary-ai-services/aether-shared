@@ -349,6 +349,43 @@ on <class>` per hop, and is on the event and the log line together with
 a cross-provider counter: a same-provider hop never increments it. A response a fallback served is not written to the C1/C4 caches,
 whose keys name the routed vendor and requested model.
 
+#### Provider allowlist (`spec.providers`, Plan #24 2c, D8)
+
+`constraints.deny_vendors` names a vendor. It cannot say "Qwen weights on a US
+provider are fine, Qwen on Alibaba Cloud is not", because the weights are the
+same and only the jurisdiction the text lands in differs. A **policy bundle**
+can therefore carry a provider allowlist keyed on (vendor, hosting, model):
+
+```jsonc
+"providers": {
+  "allow": [{"model": "qwen*"},                                  // any non-default-denied host
+            {"vendor": "dashscope", "jurisdiction": "CN", "model": "qwen*"}],  // opens CN, deliberately
+  "deny":  [{"region": "cn-*"}]
+}
+```
+
+- **Hosting is the gateway's declaration, never the bundle's.** Each provider
+  entry in the router's config declares `hosting: {region, jurisdiction}`
+  (ISO alpha-2 or `SELF`). The built-in `openai` and `anthropic` are `US`.
+- **Evaluation, first match wins:** a matching `deny` refuses; an endpoint in a
+  default-denied jurisdiction (`CN` today) is refused unless a matching `allow`
+  entry **names that jurisdiction**; a non-empty `allow` list refuses what it
+  does not match; otherwise allowed. A model-only allow entry never opens a
+  China-hosted endpoint. A vendor's international endpoint (Singapore) keeps
+  the vendor's jurisdiction.
+- **Default-deny binds with no bundle at all**, on every gateway, because it is
+  the gateway's rule.
+- **Per risk level** falls out of route rules: rules match `risk` in
+  `TAS-Labels` and resolve to different bundles, so an allowance written on
+  the informational bundle never reaches safety-critical traffic.
+- **Enforced everywhere `constraints` is:** the pin, the strategy's choice,
+  selection candidates, affinity, chain tiers and request-level fallback. A
+  denied target is skipped with its reason on the decision; when nothing
+  permitted remains the request fails with `provider_not_allowed` (HTTP 403).
+- Fields: `vendor`, `jurisdiction`, `region`, `model`; any may be omitted,
+  `region` and `model` take a trailing `*`; at most 50 entries per list.
+  Contract: `go-aiqg-resilience` `ProviderPolicy`.
+
 ### 5.5 `affinity` — three needs, one field
 
 "Session stickiness" covers three unrelated things:
