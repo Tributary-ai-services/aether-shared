@@ -154,7 +154,7 @@ Tested in aiqg-dashboard-be `internal/handlers/route_rule_labels_test.go` (`Test
 
 **Locale-group drafts and `matcher_origin`.** `POST /api/v1/route-rules` accepts `matcher_origin: {kind: "locale_group", tier, pack?}`. The server resolves the group to its member locales (every locale `simulate.LocaleTier` places in the tier), stores them explicitly in `matcher.labels.locale`, and records the resolution in `aiqg.route_rule.matcher_origin` (migration 084): `{kind, tier, pack, label, locales, resolved_from: "simulate.LocaleTier", resolved_at}`. It is the route-rule twin of `experiment.cohort_origin` (083) and follows the same rules:
 - A caller may restate the members, but only exactly: otherwise `400 matcher_origin_mismatch`. A bad kind or tier is `400 invalid_matcher_origin`; an invalid labels matcher (an empty value list, a key outside `[a-z][a-z0-9_]{0,39}`, both `locale` and `target_locale`) is `400 invalid_matcher`.
-- A draft with `matcher_origin` needs **Lab access** (`aiqg-lab` or the admin role; `403 lab_access_required`) and is **always created switched off**, whatever the body's `enabled` says.
+- A draft with `matcher_origin` needs **Lab access** (`aiqg-lab`, the admin role, or a team's modelling access, org-structure-and-attribution.md §8.1.3; `403 lab_access_required`) and is **always created switched off**, whatever the body's `enabled` says.
 - A body `tenant_id` naming another tenant is `403 cross_tenant`. Every read and write is scoped to the caller's tenant, so another tenant's rule id is a 404.
 - A matcher patch that changes the locales clears `matcher_origin`; a patch cannot set one.
 
