@@ -909,6 +909,61 @@ data:
               description: |
                 kube-state-metrics or the cAdvisor scrape has gone away, so every capacity rule here has quietly stopped evaluating. Nothing is watching reservations, and a blank panel looks exactly like a healthy one.
                 Check: up{job="kube-state-metrics"} and up{job="kubernetes-cadvisor"} — both were added by aether-shared#89 (OPS-37 Phase 0).
+  pod-restart-alerts.yml: |
+    # Nothing used to alert on a pod that restarts forever (backlog #12): crawl4ai
+    # crash-looped from 2026-04-06 for five months and was found by accident.
+    # Both rules rest on kube-state-metrics, added by OPS-37 Phase 0.
+    #
+    # Thresholds are measured, not guessed. Both expressions were replayed over 7
+    # days of real history (2026-12-22..29) at the `for:` below:
+    #   - PodRestartingRepeatedly catches the 13-minute crash-loop of the broken
+    #     deeplake-api 2.0.1 rollout AND a control-plane event at ~03:25Z on
+    #     2026-12-29 where five controllers (argo workflow-controller, both spark
+    #     operators, federated-mcp, dbhub-operator) looped for 15 minutes — and
+    #     nothing else.
+    #   - PodCrashLoopBackOff catches only the deeplake-api loop.
+    #
+    # `increase(...[10m]) >= 1` is what separates a pod that is STILL restarting
+    # from one that restarted a few times an hour ago: increase over 1h alone
+    # stays true for the whole hour after any burst.
+    #
+    # A big lifetime counter is deliberately NOT an alert. local-path-provisioner
+    # (1,654) and metallb controller (1,646) are history, not a live fire; only the
+    # recent rate matters.
+    groups:
+      - name: tas_pod_restarts
+        rules:
+          - alert: PodRestartingRepeatedly
+            expr: |
+              increase(kube_pod_container_status_restarts_total[1h]) >= 3
+              and
+              increase(kube_pod_container_status_restarts_total[10m]) >= 1
+            for: 10m
+            labels:
+              severity: warning
+              service: kubernetes
+              component: workload-health
+            annotations:
+              summary: "{{ $labels.namespace }}/{{ $labels.pod }} ({{ $labels.container }}) keeps restarting"
+              description: |
+                Container {{ $labels.container }} in {{ $labels.namespace }}/{{ $labels.pod }} restarted {{ $value | humanize }} times in the last hour and is still restarting. A pod can sit Running 1/1 between crashes, so `kubectl get pods` can look fine.
+                Why it died: kubectl describe pod -n {{ $labels.namespace }} {{ $labels.pod }}   (Last State / Reason / Exit Code)
+                Its output: Loki, {namespace="{{ $labels.namespace }}", pod="{{ $labels.pod }}"} — not `kubectl logs`, which only shows the current container.
+                Several unrelated controllers alerting together at the same minute is a control-plane or node event, not N bugs: look at the API server / node first.
+
+          - alert: PodCrashLoopBackOff
+            expr: kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff"} == 1
+            for: 5m
+            labels:
+              severity: warning
+              service: kubernetes
+              component: workload-health
+            annotations:
+              summary: "{{ $labels.namespace }}/{{ $labels.pod }} is in CrashLoopBackOff"
+              description: |
+                Container {{ $labels.container }} in {{ $labels.namespace }}/{{ $labels.pod }} has been waiting in CrashLoopBackOff for 5 minutes, so it is not serving. Kubernetes backs off up to 5 minutes between attempts, so the restart counter alone understates how long it has been down.
+                kubectl describe pod -n {{ $labels.namespace }} {{ $labels.pod }}; then Loki for {namespace="{{ $labels.namespace }}", pod="{{ $labels.pod }}"}.
+
   semcache-judge-alerts.yml: |
     groups:
       - name: aiqg_semcache_judge
