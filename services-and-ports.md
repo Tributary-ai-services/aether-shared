@@ -12,6 +12,12 @@ The shared infrastructure provides common services used across multiple TAS comp
   - Health Check: `redis-cli ping`
   - Volume: `redis_shared_data`
 
+- **Databunker token vault** (databunker, namespace `tas-shared`): `3000`, in-cluster only
+  - Purpose: token → value for AIQG `tokenize` policy rules
+  - Database: its own Postgres, `databunker-postgres` (`5432`), not the shared one
+  - Health Check: `GET /status`
+  - Kubernetes only: `k8s-shared-infrastructure/databunker.yaml`, setup in `DATABUNKER-SETUP.md`
+
 - **PostgreSQL Database** (tas-postgres-shared): `5432`
   - Purpose: Primary shared database for TAS services
   - Database: `tas_shared`

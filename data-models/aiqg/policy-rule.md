@@ -18,6 +18,14 @@ plan_ref: build-vs-reuse.md §2.5, §2.10, §7.5
 
 ---
 
+> **As built (2026-12-29).** This document is the original design (`rule_type`, JsonLogic
+> conditions, Neo4j). What is deployed is simpler: a row in PostgreSQL `aiqg.policy_rule`
+> with `pattern_id` (a Gatekeeper pattern), `severity` (`low`, `medium`, `high`, `critical`),
+> `enabled`, and `action`, one of **`log`, `redact`, `tokenize`, `block`**. `tokenize`
+> (aiqg-dashboard-be migration 091) is the reversible form of `redact`. What each action
+> does in an enforcing bundle is in [[routing-decision]] §7, "Step 8, as built". A `block`
+> rule answers HTTP 422, not the 403 given below.
+
 ## 1. Overview
 
 ### Purpose
@@ -682,4 +690,5 @@ JsonLogic can't easily express "match any of 200 known prompt-injection regexes.
 
 | Version | Date | Author | Notes |
 |---|---|---|---|
+| 1.0.1 | 2026-12-29 | TAS Platform | "As built" note: the deployed `aiqg.policy_rule` and its `action` values, including the new `tokenize`. |
 | 1.0.0 | 2026-05-31 | TAS Platform | Initial spec draft — `:AIQGPolicyRule` Neo4j node, 11 starter rules in `Gatekeeper/configs/rules/aiqg_starter_rules.yaml` (new additive file), 8 action types (4 MVP + 4 Phase-2), JsonLogic condition surface, `:INCLUDES_RULE` / `:DERIVED_FROM` / `:MATCHED_RULE` edges. Non-breaking per build-vs-reuse §1.2. |

@@ -98,7 +98,7 @@ Appendix C.
 | capability | state | evidence |
 |---|---|---|
 | Policy bundle resolution | **live** | `source=route_rule` proven for tenant `65ea3247` |
-| Policy **enforcement** | **not built** | `pkg/aiqg/policy`: *"Phase 4.0 — observation-only"*; no `block`/`redact` handling anywhere |
+| Policy **enforcement** | **built** (step 8; was *not built* when this table was written) | `tas-llm-router/internal/server/enforcement.go`, `tokenize.go`. See "Step 8, as built" in §7. |
 | A/B model testing | **live**, separate surface | `experiments.NewResolver`, `server.go:513/545` |
 | Provider fallback | **live**, global only | `internal/routing/router.go`; `fallback_enabled` is process-wide |
 | Per-rule provider steering | **dead column** | `provider_override` stored, CRUD'd, validated — never returned, never read |
@@ -783,6 +783,29 @@ that may only lower a provider’s advertised window.
 
 **Acceptance** — a `block` rule blocks; an enforcing bundle containing only `log`
 rules is rejected; the dry-run diff matches actual enforcement when enabled.
+
+#### Step 8, as built (2026-12-29)
+
+A rule's action is one of `log`, `redact`, `tokenize`, `block` (`aiqg.policy_rule.action`;
+`tokenize` added by aiqg-dashboard-be migration 091). Actions apply to the **request** only,
+and only when the resolved bundle's `enforcement.mode` is `enforce`. In `observe` the gateway
+records `would_block` / `would_redact` and changes nothing.
+
+| action | In an enforcing bundle | Event outcome |
+|---|---|---|
+| `log` | Nothing. The finding is recorded. | `allowed` |
+| `redact` | The values that rule matched are masked before the vendor call. Only those: a pattern the bundle logs, or has no rule for, is left as it was. | `redacted` |
+| `tokenize` | The values that rule matched are replaced by a token before the vendor call, and the token is turned back into the value in the response written to the caller. | `redacted` |
+| `block` | The request is refused with HTTP 422, `blocked by policy: <pattern ids>`. Never the matched value. | `blocked` |
+
+- **Strongest wins.** A request matching a `block` rule and a `redact` or `tokenize` rule is blocked.
+- **Redaction is per rule.** It works from the findings the inbound scan produced, with no second scan. The gateway-wide `GATEKEEPER_REDACT_ENABLED` switch is separate: it masks every finding regardless of the bundle and is unchanged.
+- **Redaction fails closed.** If a governed value cannot be replaced, the request is refused with 422.
+- **Tokens** are `[kind:tk<16 hex>]`, a keyed hash (HMAC-SHA256, `AIQG_TOKENIZE_KEY`) of tenant and value. They are deterministic, so the same value is the same token on every request and replica and prompt caching keeps working, and they are never shared between tenants.
+- **Where the value comes back.** Only in the caller's copy of the response: buffered, cached and streamed (a token split across stream deltas is held until whole). The stream buffer, the response cache, the judge, events and the content topic keep the token.
+- **The vault.** With `AIQG_TOKENIZE_VAULT_URL` set, token → value is written to Databunker before the token is used (one record per token, found by `login = <tenant>.<token id>`). Without it, a token is reversible for that request's caller only. No API reads the vault yet. Manifests and setup: `k8s-shared-infrastructure/databunker.yaml` and `DATABUNKER-SETUP.md`.
+- **Never raw.** With no key, or when the vault does not take a value, a `tokenize` match is masked like a `redact` match. `llm_router_tokenized_values_total{outcome}` counts `tokenized` against `masked`.
+- **Not built:** tokenization has no outcome of its own on the event (it shares `redacted`); responses are not scanned against bundle rules; the mask format is the gateway-wide `GATEKEEPER_REDACT_STRATEGY`, not per rule.
 
 ---
 
