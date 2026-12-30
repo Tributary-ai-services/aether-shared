@@ -1,6 +1,6 @@
 # Reference sets and bake-offs
 
-Plan #24 items 3a and 3b (`AIQG_BUSINESS_FUNCTION_MODELS_PLAN.md`). Owner: aiqg-dashboard-be (`internal/refset`, `internal/bakeoff`; migrations 091 and 092).
+Plan #24 items 3a–3d (`AIQG_BUSINESS_FUNCTION_MODELS_PLAN.md`). Owner: aiqg-dashboard-be (`internal/refset`, `internal/bakeoff`; migrations 091–094).
 
 ## Why they exist
 
@@ -71,6 +71,28 @@ While it runs, the runner reserves each call's worst case before sending it and 
 
 The hourly cell-quality job (`aiqg.model_cell_quality`, 1f) adds a `bakeoff` row per (tenant, model, cell) from that cell's **latest finished run** (`done` or `stopped_budget`) under the label model, in both windows: a bake-off is a fixed experiment, not a window of traffic. The row carries `n` (scored outputs), `chrf_n`/`chrf_mean` (new in migration 092, bake-off rows only), and the judge, glossary and format figures. Lab ▸ Model selection's Locales view shows it as its own `bakeoff` column (`estimate: false`), with chrF omitted below 50.
 
+## Judge calibration (3c)
+
+Before the judge's figures are trusted in a locale, a **calibration run** (a run of `kind: calibration`, migration 093) shows it that locale's calibration-split segments five ways: the approved human translation (`reference`, which it should accept) and four deterministic corruptions it should catch: `corrupt_number` (a number changed), `corrupt_drop` (last 40% of the words removed), `corrupt_swap` (another segment's translation), `corrupt_untranslated` (the source). A variant that does not apply to a segment is skipped. No candidate model is called; the outputs are judged with vendor `human`, so no judge is excluded.
+
+Verdicts come from the judge's error **severities**, not its score (loc-v1's score is a penalty per source word, so one major error dents a long segment less than a short one): **accepted** = no major or critical error, **detected** = at least one.
+
+| Status | Rule |
+|---|---|
+| passed | ≥ 20 references and ≥ 20 corruptions, acceptance ≥ 80 % and detection ≥ 80 % |
+| failed | the minimums met, either rate below 80 %; the reason names the miss |
+| insufficient | below the minimums |
+
+A locale's status is its latest finished calibration run that covered it. In a **failed** locale the Locales scoreboard withholds every tier's judged figure (`value` removed, `withheld` = the reason, note `judge_withheld_calibration`), and 2a's cell floors leave the judged figure out of the pool (an unreadable calibration drops every judged figure from the floors). Calibration runs never feed the bakeoff tier.
+
+## COMET (3d)
+
+COMET (`Unbabel/wmt22-comet-da`, Apache-2.0) is a learned reference-based score shown **beside chrF, never instead of it**, and **never for Haitian Creole or Inuktitut** (`ht`, `iu`), which its training data barely covers (decision D7).
+
+- Self-hosted on CPU: `services/comet-scorer` in aiqg-dashboard-be, Deployment `aiqg/comet-scorer` at **replicas 0** (the model is ~2.3 GB, ~3–4 GiB resident). Scale it to 1 for a run. It runs in the cluster, so no text leaves it; the cloud-GPU path waits on the customer's consent.
+- After a run's calls (also after a budget stop: it costs nothing), the runner scores the ok results in batches of 32. Each result has `comet` or `comet_skip`: `locale_excluded`, `comet_unavailable` (scaled to zero or loading; asked once per run), `comet_failed`, `no_output_text`, `comet_not_configured`. It never fails a run.
+- Migration 094 adds `comet`/`comet_skip` to results and `comet_n`/`comet_mean` to `model_cell_quality`; the scoreboard's bakeoff column carries a `comet` figure (minimum 50), absent for ht/iu.
+
 ## API (aiqg-dashboard-be)
 
 | Route | Who | |
@@ -85,5 +107,6 @@ The hourly cell-quality job (`aiqg.model_cell_quality`, 1f) adds a `bakeoff` row
 | `GET /api/v1/loc/bakeoffs/:id` | org members | the run and its figures by model and cell |
 | `GET /api/v1/loc/bakeoffs/:id/results[?model=&cell=&include_text=true]` | org members | per-segment results; text needs a filter (500 rows at most) |
 | `POST /api/v1/loc/bakeoffs/:id/cancel` | org owners and admins | audited `loc.bakeoff.cancel`; 409 once finished |
+| `GET /api/v1/loc/judge-calibration` | org members | each locale's latest judge calibration, thresholds, variants |
 
-Bake-offs are on only where `BAKEOFF_GATEWAY_URL`, `INTERNAL_AUTH_TOKEN`, the price list and reference sets are all configured (the internal deployment); elsewhere the routes answer `503 bakeoffs_unavailable`. `BAKEOFF_JUDGE_MODELS` lists the judges (`vendor:model`, comma-separated); empty means outputs are scored without a judge.
+Bake-offs are on only where `BAKEOFF_GATEWAY_URL`, `INTERNAL_AUTH_TOKEN`, the price list and reference sets are all configured (the internal deployment); elsewhere the routes answer `503 bakeoffs_unavailable`. `BAKEOFF_JUDGE_MODELS` lists the judges (`vendor:model`, comma-separated); empty means outputs are scored without a judge (and calibration is refused). `BAKEOFF_COMET_URL` is the in-cluster scorer; empty records `comet_not_configured`. A calibration run is `POST /loc/bakeoffs` with `"kind":"calibration"` and no candidates.

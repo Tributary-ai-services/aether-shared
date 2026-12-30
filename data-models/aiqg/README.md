@@ -25,7 +25,7 @@ This directory contains the 16 data-model docs and the master plan for the AIQG 
 | [request-structure.md](./request-structure.md) | system/user/history/tools/context observational snapshot |
 | [response-structure.md](./response-structure.md) | response text/tool calls/finish/logprobs/validity observational snapshot |
 | [inferred-labels.md](./inferred-labels.md) | workflow_type, retry_of_previous, abandonment, hedge — heuristic labels |
-| [reference-sets-and-bakeoffs.md](./reference-sets-and-bakeoffs.md) | Plan #24 3a/3b — customer reference translations (splits, storage) and bake-off runs (gateway calls, budget, scoreboard bakeoff tier) |
+| [reference-sets-and-bakeoffs.md](./reference-sets-and-bakeoffs.md) | Plan #24 3a–3d — reference translations, bake-off runs (gateway calls, budget, bakeoff tier), judge calibration, COMET |
 | [tag-set.md](./tag-set.md) | quality/policy/NIST AI RMF/compliance tag taxonomy |
 | [policy-bundle.md](./policy-bundle.md) | Named, versioned policy bundle collections (Neo4j) |
 | [policy-rule.md](./policy-rule.md) | Individual rule definitions composed into bundles (Neo4j) |
