@@ -803,7 +803,7 @@ records `would_block` / `would_redact` and changes nothing.
 - **Redaction fails closed.** If a governed value cannot be replaced, the request is refused with 422.
 - **Tokens** are `[kind:tk<16 hex>]`, a keyed hash (HMAC-SHA256, `AIQG_TOKENIZE_KEY`) of tenant and value. They are deterministic, so the same value is the same token on every request and replica and prompt caching keeps working, and they are never shared between tenants.
 - **Where the value comes back.** Only in the caller's copy of the response: buffered, cached and streamed (a token split across stream deltas is held until whole). The stream buffer, the response cache, the judge, events and the content topic keep the token.
-- **The vault.** With `AIQG_TOKENIZE_VAULT_URL` set, token → value is written to Databunker before the token is used (one record per token, found by `login = <tenant>.<token id>`). Without it, a token is reversible for that request's caller only. No API reads the vault yet.
+- **The vault.** With `AIQG_TOKENIZE_VAULT_URL` set, token → value is written to Databunker before the token is used (one record per token, found by `login = <tenant>.<token id>`). Without it, a token is reversible for that request's caller only. No API reads the vault yet. Manifests and setup: `k8s-shared-infrastructure/databunker.yaml` and `DATABUNKER-SETUP.md`.
 - **Never raw.** With no key, or when the vault does not take a value, a `tokenize` match is masked like a `redact` match. `llm_router_tokenized_values_total{outcome}` counts `tokenized` against `masked`.
 - **Not built:** tokenization has no outcome of its own on the event (it shares `redacted`); responses are not scanned against bundle rules; the mask format is the gateway-wide `GATEKEEPER_REDACT_STRATEGY`, not per rule.
 

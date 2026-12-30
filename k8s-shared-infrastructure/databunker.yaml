@@ -1,0 +1,306 @@
+# Databunker: the token vault for AIQG `tokenize` policy rules.
+#
+# When an enforcing policy bundle has a `tokenize` rule, the AIQG gateway
+# (tas-llm-router, internal/tokenvault) replaces the matched value with a token
+# before the vendor call and writes token -> value here, one record per token,
+# found by its `login` ("<tenant>.<token id>"). See data-models/aiqg/
+# routing-decision.md, "Step 8, as built".
+#
+# What is in this file
+#   - databunker-postgres: a Postgres of its own. The vault holds the personal
+#     data the gateway keeps out of every other store, so it does not share
+#     postgres-shared with every other TAS service.
+#   - databunker: the service, port 3000, ClusterIP only. No ingress, no
+#     NodePort: nothing outside the cluster should reach a PII vault.
+#   - NetworkPolicies: only the gateway namespace may call the vault, and only
+#     the vault may call its database. They take effect only on a CNI that
+#     enforces NetworkPolicy; on one that does not, they are inert, not harmful.
+#
+# NOT in this file: the Secret. Create it once, before applying (see
+# DATABUNKER-SETUP.md beside this file). Nothing here holds a key.
+#
+#   databunker-secret (namespace tas-shared)
+#     masterkey          48 hex characters. Encrypts every record. LOSING IT
+#                        LOSES THE VAULT: there is no recovery without it.
+#     roottoken          a UUID. The API credential the gateway sends.
+#     postgres-password  password of the vault's own database role.
+#
+# Not in kustomization.yaml on purpose, like redis-semcache.yaml: applying the
+# shared stack must not start a vault whose Secret has not been created.
+#
+# QoS: BestEffort (no requests), per the TAS resource policy.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: databunker-config
+  namespace: tas-shared
+  labels:
+    app: databunker
+    component: token-vault
+data:
+  # Only what differs from Databunker's defaults, plus `server`, which has
+  # none: without it the service starts listening on no address at all and
+  # never becomes ready (seen on a real run, 2026-12-30).
+  databunker.yaml: |
+    server:
+      host: "0.0.0.0"
+      port: 3000
+    generic:
+      # Creating a record needs the root token. The upstream sample file sets
+      # this to true, which would let any pod that can reach the service write
+      # to the vault.
+      create_user_without_access_token: false
+      # Listing every record is never needed by the gateway.
+      list_users: false
+      # Keep the audit trail: who read or wrote which record.
+      disable_audit: false
+    policy:
+      # Audit rows only. Token records carry no expiry and are kept until
+      # deleted.
+      max_audit_retention_period: "12m"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: databunker-postgres
+  namespace: tas-shared
+  labels:
+    app: databunker-postgres
+    component: token-vault
+spec:
+  clusterIP: None
+  selector:
+    app: databunker-postgres
+  ports:
+  - name: postgres
+    port: 5432
+    targetPort: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: databunker-postgres
+  namespace: tas-shared
+  labels:
+    app: databunker-postgres
+    component: token-vault
+spec:
+  serviceName: databunker-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: databunker-postgres
+  template:
+    metadata:
+      labels:
+        app: databunker-postgres
+        component: token-vault
+    spec:
+      containers:
+      - name: postgres
+        image: postgres:16-alpine
+        ports:
+        - name: postgres
+          containerPort: 5432
+        env:
+        # The image creates this role and a database it owns on first start.
+        - name: POSTGRES_USER
+          value: bunkeruser
+        - name: POSTGRES_DB
+          value: databunkerdb
+        - name: POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: databunker-secret
+              key: postgres-password
+        - name: PGDATA
+          value: /var/lib/postgresql/data/pgdata
+        readinessProbe:
+          exec:
+            command: ["pg_isready", "-U", "bunkeruser", "-d", "databunkerdb"]
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        livenessProbe:
+          exec:
+            command: ["pg_isready", "-U", "bunkeruser", "-d", "databunkerdb"]
+          initialDelaySeconds: 30
+          periodSeconds: 20
+        volumeMounts:
+        - name: data
+          mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      resources:
+        requests:
+          # A token record is a few hundred bytes; 5Gi is millions of them.
+          storage: 5Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: databunker
+  namespace: tas-shared
+  labels:
+    app: databunker
+    component: token-vault
+spec:
+  type: ClusterIP
+  selector:
+    app: databunker
+  ports:
+  - name: http
+    port: 3000
+    targetPort: 3000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: databunker
+  namespace: tas-shared
+  labels:
+    app: databunker
+    component: token-vault
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: databunker
+  template:
+    metadata:
+      labels:
+        app: databunker
+        component: token-vault
+    spec:
+      # No Kubernetes API access is needed.
+      automountServiceAccountToken: false
+      initContainers:
+      # Creates the tables and registers the root token on the first run, and
+      # prints "Database is alredy initialized." on every run after it. It
+      # retries the database for 60 seconds, so it tolerates Postgres starting
+      # at the same time.
+      #
+      # databunker -init exits 0 even when it fails. If the vault never becomes
+      # ready, read this container's log first.
+      - name: init
+        image: securitybunker/databunker:0.8.45@sha256:881d043af98784c683c8b0d26de7476fffd66f601e53dd7536f6f0bb28e39acf
+        command: ["/databunker/bin/databunker"]
+        args: ["-init", "-db", "databunkerdb", "-conf", "/databunker/conf/databunker.yaml"]
+        env: &databunker-env
+        - name: DATABUNKER_MASTERKEY
+          valueFrom:
+            secretKeyRef:
+              name: databunker-secret
+              key: masterkey
+        # Read only by -init; harmless to the running service.
+        - name: DATABUNKER_ROOTTOKEN
+          valueFrom:
+            secretKeyRef:
+              name: databunker-secret
+              key: roottoken
+        # PGSQL_HOST is what selects the Postgres backend (unset means SQLite
+        # in the container's own filesystem, which a restart would lose).
+        - name: PGSQL_HOST
+          value: databunker-postgres.tas-shared.svc.cluster.local
+        - name: PGSQL_PORT
+          value: "5432"
+        - name: PGSQL_USER_NAME
+          value: bunkeruser
+        - name: PGSQL_USER_PASS
+          valueFrom:
+            secretKeyRef:
+              name: databunker-secret
+              key: postgres-password
+        # Databunker's driver (lib/pq) requires TLS unless told otherwise, and
+        # this Postgres serves none. The hop is pod to pod inside tas-shared,
+        # and the values are already encrypted with the master key before they
+        # are written. Turn TLS on in Postgres and remove this to encrypt the
+        # hop as well.
+        - name: PGSSLMODE
+          value: disable
+        volumeMounts: &databunker-mounts
+        - name: config
+          mountPath: /databunker/conf
+          readOnly: true
+      containers:
+      - name: databunker
+        # Pinned to the digest of 0.8.45 (the same image as `latest` on
+        # 2026-12-30).
+        image: securitybunker/databunker:0.8.45@sha256:881d043af98784c683c8b0d26de7476fffd66f601e53dd7536f6f0bb28e39acf
+        # Not the image's run.sh: that script is for the SQLite file and would
+        # initialise a second, empty database beside this one.
+        command: ["/databunker/bin/databunker"]
+        args: ["-start", "-db", "databunkerdb", "-conf", "/databunker/conf/databunker.yaml"]
+        ports:
+        - name: http
+          containerPort: 3000
+        env: *databunker-env
+        readinessProbe:
+          httpGet:
+            path: /status
+            port: 3000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        livenessProbe:
+          httpGet:
+            path: /status
+            port: 3000
+          initialDelaySeconds: 30
+          periodSeconds: 20
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts: *databunker-mounts
+      volumes:
+      - name: config
+        configMap:
+          name: databunker-config
+---
+# Only the gateway namespace may call the vault.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: databunker-ingress
+  namespace: tas-shared
+  labels:
+    app: databunker
+    component: token-vault
+spec:
+  podSelector:
+    matchLabels:
+      app: databunker
+  policyTypes: ["Ingress"]
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: tas-llm-router
+    ports:
+    - protocol: TCP
+      port: 3000
+---
+# Only the vault may call its database.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: databunker-postgres-ingress
+  namespace: tas-shared
+  labels:
+    app: databunker-postgres
+    component: token-vault
+spec:
+  podSelector:
+    matchLabels:
+      app: databunker-postgres
+  policyTypes: ["Ingress"]
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: databunker
+    ports:
+    - protocol: TCP
+      port: 5432
