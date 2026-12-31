@@ -76,10 +76,15 @@ mapfile -t ALL < <(
   # TASDriftUncheckableRising was two hours from firing over a directory whose
   # whole purpose is to never be applied. Deleting the tree did not remove it
   # from this walk; only excluding archives does.
+  # `*/.worktrees/*` is excluded because a git worktree is a second checkout of a
+  # tree this walk already visits at its real path. 2026-12-30: 86 trees were being
+  # examined, 55 of them worktree copies, so the pushed gauges read 32 drifted /
+  # 31 uncheckable for a repo set that really has 7 / 3 (and the two ratchet
+  # alerts fired on the inflated number). Every feature branch made it worse.
   find "$ROOT" -maxdepth 5 -name kustomization.yaml \
     -not -path '*/node_modules/*' -not -path '*/.claude/*' \
     -not -path '*/mirror/*' -not -path '*/.docwt-*' \
-    -not -path '*/archive/*' 2>/dev/null |
+    -not -path '*/archive/*' -not -path '*/.worktrees/*' 2>/dev/null |
   xargs -r -n1 dirname | sort -u
 )
 mapfile -t CHILDREN < <(
